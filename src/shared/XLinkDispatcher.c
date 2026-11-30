@@ -1156,6 +1156,14 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
 
     curr->schedulerId = -1;
     curr->resetXLink = 1;
+
+    // Destroy the semaphores without queueMutex. XLink_sem_destroy() waits until no
+    // thread waits on the semaphore. A thread in DispatcherAddEvent_() that holds
+    // addEventSem locks queueMutex before it posts addEventSem to the next waiter,
+    // so destroying addEventSem under queueMutex deadlocks when two threads add an
+    // event while the link goes down.
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
+
     XLink_sem_destroy(&curr->addEventSem);
     XLink_sem_destroy(&curr->notifyDispatcherSem);
     localSem_t* temp = curr->eventSemaphores;
@@ -1166,8 +1174,6 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
         temp++;
     }
     numSchedulers--;
-
-    XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
 
     mvLog(MVLOG_INFO, "Clean Dispatcher Successfully...");
     if(pthread_mutex_unlock(&clean_mutex) != 0) {
