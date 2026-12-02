@@ -97,6 +97,17 @@ xLinkPlatformErrorCode_t tcpip_boot_bootloader(const char* name);
 int tcpipPlatformRead(void *fd, void *data, int size);
 int tcpipPlatformWrite(void *fd, void *data, int size);
 int tcpipPlatformConnect(const char *devPathRead, const char *devPathWrite, void **fd);
+/**
+ * As tcpipPlatformConnect, but gives up when the connection is not established within timeoutMs
+ * @returns 0 when connected, X_LINK_PLATFORM_TIMEOUT when the time ran out, a negative value on other errors
+ */
+int tcpipPlatformConnectWithTimeout(const char *devPathRead, const char *devPathWrite, void **fd, unsigned int timeoutMs);
+/**
+ * Turns on TCP keepalive for the connection and limits how long sent data may stay unacknowledged, so that a
+ * connection to a dead peer (powered off, cable pulled) fails after about timeoutMs instead of after minutes
+ * @returns X_LINK_PLATFORM_SUCCESS, or X_LINK_PLATFORM_ERROR when the socket is unknown or keepalive cannot be enabled
+ */
+xLinkPlatformErrorCode_t tcpipPlatformSetKeepAlive(void *fdKey, unsigned int timeoutMs);
 int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void **fd, long *sockFd);
 xLinkPlatformErrorCode_t tcpipPlatformBootBootloader(const char *name);
 int tcpipPlatformClose(void *fd);

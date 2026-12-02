@@ -77,6 +77,11 @@ xlink_add_test(multithreading_search_test multithreading_search_test.cpp)
 # RTT test
 xlink_add_test(rtt_test rtt_test.cpp)
 
+# Time limits and keepalive of TCP/IP links (raw POSIX sockets play the silent peers)
+if(NOT WIN32)
+    xlink_add_test(tcpip_timeouts_test tcpip_timeouts_test.cpp)
+endif()
+
 # WIP
 # Throughput test
 # xlink_add_test(throughput_test throughput_test.cpp)

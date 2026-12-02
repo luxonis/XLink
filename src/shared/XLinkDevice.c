@@ -27,6 +27,9 @@
 
 #if (defined(_WIN32) || defined(_WIN64))
 #include "win_time.h"
+#include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "tcpip_host.h"
@@ -51,6 +54,8 @@ linkId_t nextUniqueLinkId = 0; //incremental number, doesn't get decremented.
 
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t init_once = 0;
+// XLinkServerOnlyWithTimeout() calls take turns waiting for their client's ping, see there
+static pthread_mutex_t serverPingMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // ------------------------------------
 // Helpers declaration. Begin.
@@ -174,7 +179,58 @@ XLinkError_t XLinkServer(XLinkHandler_t* handler, const char* deviceId, XLinkDev
 }
 
 
-XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
+// Absolute CLOCK_REALTIME time timeoutMs from now, for sem_timedwait() and DispatcherWaitEventCompleteTimeout()
+static struct timespec deadlineAfter(unsigned int timeoutMs)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeoutMs / 1000;
+    deadline.tv_nsec += (long)(timeoutMs % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000;
+    }
+    return deadline;
+}
+
+static void sleepOneMs(void)
+{
+#if (defined(_WIN32) || defined(_WIN64))
+    Sleep(1);
+#else
+    usleep(1000);
+#endif
+}
+
+// Waits until the dispatcher of the connection has ended. It ends by itself once the connection is closed, and frees
+// the link then. The handle is a copy: the link can be freed, and its slot taken by a later link, while this waits.
+// cutAfterMs: 0 closes the connection at once, a positive value closes it when the dispatcher has not ended by then.
+// Counts milliseconds instead of waiting for a time of day, which a clock step (NTP, PTP) would move.
+static void waitForDispatcherEnd(xLinkDeviceHandle_t handle, int cutAfterMs)
+{
+    if (handle.xLinkFD == NULL) {
+        return;
+    }
+    if (cutAfterMs <= 0) {
+        DispatcherDeviceFdDown(&handle);
+    }
+    for (int waitedMs = 0; DispatcherIsRunning(handle.xLinkFD); waitedMs++) {
+        if (waitedMs == cutAfterMs) {
+            DispatcherDeviceFdDown(&handle);
+        }
+        sleepOneMs();
+    }
+}
+
+// Closes the connection of a link that was not handed out, and releases the link, when its dispatcher did not start
+static void releaseUnstartedLink(xLinkDesc_t* link)
+{
+    XLinkPlatformCloseRemote(&link->deviceHandle);
+    freeGivenLink(link);
+}
+
+// XLinkServerOnly() and XLinkServerOnlyWithTimeout(): a negative pingTimeoutMs waits for the ping as long as it takes
+static XLinkError_t serverOnly(XLinkHandler_t* handler, int pingTimeoutMs)
 {
     XLINK_RET_IF(handler == NULL);
     if (strnlen(handler->devicePath, MAX_PATH_LENGTH) < 2) {
@@ -203,17 +259,66 @@ XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
         return parsePlatformError(connectStatus);
     }
 
-    XLINK_RET_ERR_IF(
-        DispatcherStartServer(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
+    if (pingTimeoutMs < 0) {
+        XLINK_RET_ERR_IF(
+            DispatcherStartServer(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
 
-    // Wait till client pings
-    while(((sem_wait(&pingSem) == -1) && errno == EINTR))
-        continue;
+        // Wait till client pings
+        while(((sem_wait(&pingSem) == -1) && errno == EINTR))
+            continue;
+    } else {
+        // The ping semaphore is one for the process. A client's ping is read only once the dispatcher of its link
+        // runs, so the calls that run at the same time take turns from the start of their dispatcher to the ping.
+        XLINK_RET_ERR_IF(pthread_mutex_lock(&serverPingMutex) != 0, X_LINK_ERROR);
+        // A ping that arrived just after an earlier call gave up on its client must not count for this client
+        while (sem_trywait(&pingSem) == 0)
+            continue;
+        // A copy: the dispatcher frees the link when it ends
+        xLinkDeviceHandle_t handle = link->deviceHandle;
+        if (DispatcherStartServer(link) != X_LINK_SUCCESS) {
+            pthread_mutex_unlock(&serverPingMutex);
+            releaseUnstartedLink(link);
+            return X_LINK_ERROR;
+        }
+        // A client that leaves before its ping brings the link down at once, instead of the reader reading on
+        DispatcherStopOnReadError(&handle);
+        int pinged = 0;
+        for (int waitedMs = 0; ; waitedMs++) {
+            if (sem_trywait(&pingSem) == 0) {
+                pinged = 1;
+                break;
+            }
+            if (waitedMs >= pingTimeoutMs || !DispatcherIsRunning(handle.xLinkFD)) {
+                break;
+            }
+            sleepOneMs();
+        }
+        if (!pinged) {
+            // A client that connects and never pings would otherwise hold up the server for good. The connection is
+            // closed under serverPingMutex: once its dispatcher ended, a late ping of this client cannot count for the
+            // next call.
+            mvLog(MVLOG_WARN, "The client did not ping within %d ms, closing the connection", pingTimeoutMs);
+            waitForDispatcherEnd(handle, 0);
+            pthread_mutex_unlock(&serverPingMutex);
+            return X_LINK_TIMEOUT;
+        }
+        pthread_mutex_unlock(&serverPingMutex);
+    }
 
     link->peerState = XLINK_UP;
     link->hostClosedFD = 0;
     handler->linkId = link->id;
     return X_LINK_SUCCESS;
+}
+
+XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
+{
+    return serverOnly(handler, -1);
+}
+
+XLinkError_t XLinkServerOnlyWithTimeout(XLinkHandler_t* handler, unsigned int pingTimeoutMs)
+{
+    return serverOnly(handler, pingTimeoutMs > (unsigned int) INT32_MAX ? INT32_MAX : (int) pingTimeoutMs);
 }
 
 int XLinkIsDescriptionValid(const deviceDesc_t *in_deviceDesc, const XLinkDeviceState_t state) {
@@ -263,8 +368,8 @@ XLinkError_t XLinkSearchForDevices(const deviceDesc_t in_deviceRequirements,
     return parsePlatformError(rc);
 }
 
-//Called only from app - per device
-XLinkError_t XLinkConnect(XLinkHandler_t* handler)
+// XLinkConnect() and XLinkConnectWithTimeout(): a negative timeoutMs has no time limit
+static XLinkError_t connectLink(XLinkHandler_t* handler, int timeoutMs)
 {
     XLINK_RET_IF(handler == NULL);
     if (strnlen(handler->devicePath, MAX_PATH_LENGTH) < 2) {
@@ -272,14 +377,23 @@ XLinkError_t XLinkConnect(XLinkHandler_t* handler)
         return X_LINK_ERROR;
     }
 
+    // The connection and the answer to the ping share the time limit
+    struct timespec deadline = {0};
+    if (timeoutMs >= 0) {
+        deadline = deadlineAfter((unsigned int) timeoutMs);
+    }
+
     xLinkDesc_t* link = getNextAvailableLink();
     XLINK_RET_IF(link == NULL);
     mvLog(MVLOG_DEBUG,"%s() device name %s glHandler %p protocol %d\n", __func__, handler->devicePath, glHandler, handler->protocol);
 
     link->deviceHandle.protocol = handler->protocol;
-    int connectStatus = XLinkPlatformConnect(handler->devicePath2, handler->devicePath,
-                                             &link->deviceHandle.protocol, &link->deviceHandle.xLinkFD);
-    
+    int connectStatus = timeoutMs < 0
+        ? XLinkPlatformConnect(handler->devicePath2, handler->devicePath,
+                               &link->deviceHandle.protocol, &link->deviceHandle.xLinkFD)
+        : XLinkPlatformConnectWithTimeout(handler->devicePath2, handler->devicePath,
+                                          &link->deviceHandle.protocol, &link->deviceHandle.xLinkFD, (unsigned int) timeoutMs);
+
     if (connectStatus < 0) {
         /**
          * Connection may be unsuccessful at some amount of first tries.
@@ -293,24 +407,76 @@ XLinkError_t XLinkConnect(XLinkHandler_t* handler)
         return parsePlatformError(connectStatus);
     }
     
-    XLINK_RET_ERR_IF(
-        DispatcherStart(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
+    if (timeoutMs < 0) {
+        XLINK_RET_ERR_IF(
+            DispatcherStart(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
+    } else if (DispatcherStart(link) != X_LINK_SUCCESS) {
+        releaseUnstartedLink(link);
+        return X_LINK_ERROR;
+    }
 
     xLinkEvent_t event = {0};
 
     event.header.type = XLINK_PING_REQ;
     event.deviceHandle = link->deviceHandle;
-    DispatcherAddEvent(EVENT_LOCAL, &event);
 
-    if (DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT)) {
-        DispatcherClean(&link->deviceHandle);
-        return X_LINK_TIMEOUT;
+    if (timeoutMs < 0) {
+        DispatcherAddEvent(EVENT_LOCAL, &event);
+
+        if (DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT)) {
+            DispatcherClean(&link->deviceHandle);
+            return X_LINK_TIMEOUT;
+        }
+    } else {
+        // A copy: the dispatcher frees the link when it ends
+        xLinkDeviceHandle_t handle = link->deviceHandle;
+        // A server that closes the connection brings the link down at once, instead of the reader reading on
+        DispatcherStopOnReadError(&handle);
+        if (DispatcherAddEvent(EVENT_LOCAL, &event) == NULL) {
+            waitForDispatcherEnd(handle, 0);
+            return X_LINK_ERROR;
+        }
+        if (DispatcherWaitEventCompleteTimeout(&handle, deadline) != 0) {
+            // The dispatcher keeps a pointer to "event" (on this stack) to copy the result to it: remove it first
+            if (DispatcherCancelEvent(&handle, &event)) {
+                mvLog(MVLOG_WARN, "The server did not answer the ping within %d ms, closing the connection", timeoutMs);
+                waitForDispatcherEnd(handle, 0);
+                return X_LINK_TIMEOUT;
+            }
+            // The answer came after the time limit, use it
+        }
+        // A ping that ends with the connection is marked answered too: only a link whose dispatcher runs is connected
+        if (!DispatcherIsRunning(handle.xLinkFD)) {
+            return X_LINK_COMMUNICATION_FAIL;
+        }
     }
 
     link->peerState = XLINK_UP;
     link->hostClosedFD = 0;
     handler->linkId = link->id;
     return X_LINK_SUCCESS;
+}
+
+//Called only from app - per device
+XLinkError_t XLinkConnect(XLinkHandler_t* handler)
+{
+    return connectLink(handler, -1);
+}
+
+XLinkError_t XLinkConnectWithTimeout(XLinkHandler_t* handler, unsigned int timeoutMs)
+{
+    return connectLink(handler, timeoutMs > (unsigned int) INT32_MAX ? INT32_MAX : (int) timeoutMs);
+}
+
+XLinkError_t XLinkSetKeepAlive(linkId_t id, unsigned int timeoutMs)
+{
+    xLinkDesc_t* link = getLinkById(id);
+    XLINK_RET_IF(link == NULL);
+    XLINK_RET_ERR_IF(timeoutMs == 0, X_LINK_ERROR);
+    // When keepalive (or the other end) ends the connection, the link goes down instead of reading on. First, so that
+    // it holds even when the socket options below fail.
+    XLINK_RET_ERR_IF(DispatcherStopOnReadError(&link->deviceHandle) != 0, X_LINK_ERROR);
+    return parsePlatformError(XLinkPlatformSetKeepAlive(&link->deviceHandle, timeoutMs));
 }
 
 
@@ -357,6 +523,10 @@ XLinkError_t XLinkResetRemote(linkId_t id)
         return X_LINK_COMMUNICATION_NOT_OPEN;
     }
 
+    // The other end answers the reset and closes the connection. A server keeps reading after a failed read: make the
+    // link stop there, else the reset never completes on a server link.
+    DispatcherStopOnReadError(&link->deviceHandle);
+
     // Add event to reset device. After sending it, dispatcher will close fd link
     xLinkEvent_t event = {0};
     event.header.type = XLINK_RESET_REQ;
@@ -381,6 +551,8 @@ XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
 {
     xLinkDesc_t* link = getLinkById(id);
     XLINK_RET_IF(link == NULL);
+    // A copy: the dispatcher frees the link when it ends, and a later link can take its slot while this waits
+    xLinkDeviceHandle_t handle = link->deviceHandle;
 
     if (getXLinkState(link) != XLINK_UP) {
         mvLog(MVLOG_WARN, "Link is down, close connection to device without reset");
@@ -388,10 +560,14 @@ XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
         return X_LINK_COMMUNICATION_NOT_OPEN;
     }
 
+    // The other end answers the reset and closes the connection. A server keeps reading after a failed read: make the
+    // link stop there, else the reset never completes on a server link.
+    DispatcherStopOnReadError(&handle);
+
     // Add event to reset device. After sending it, dispatcher will close fd link
     xLinkEvent_t event = {0};
     event.header.type = XLINK_RESET_REQ;
-    event.deviceHandle = link->deviceHandle;
+    event.deviceHandle = handle;
     mvLog(MVLOG_DEBUG, "sending reset remote event\n");
 
     struct timespec start;
@@ -412,19 +588,19 @@ XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
         return X_LINK_ERROR;
     }
 
-    XLinkError_t ret = DispatcherWaitEventCompleteTimeout(&link->deviceHandle, absTimeout);
+    XLinkError_t ret = DispatcherWaitEventCompleteTimeout(&handle, absTimeout);
 
     if(ret != X_LINK_SUCCESS){
         // Closing device link unblocks any blocked events
         // Afterwards the dispatcher can properly cleanup in its own thread
-        DispatcherDeviceFdDown(&link->deviceHandle);
+        DispatcherDeviceFdDown(&handle);
     }
 
-    // Wait for dispatcher to be closed
-    if(XLink_sem_wait(&link->dispatcherClosedSem)) {
-        mvLog(MVLOG_ERROR,"can't wait dispatcherClosedSem\n");
-        return X_LINK_ERROR;
-    }
+    // Wait for the dispatcher to end. After its answer, the other end closes the connection, which ends the dispatcher
+    // here; an other end that does not (stuck, or a version with a race there) gets the time limit once more, then
+    // the connection is cut. Not a wait on the link's dispatcherClosedSem: the link can be freed and taken by a
+    // later link before this thread waits.
+    waitForDispatcherEnd(handle, timeoutMs > 0 ? timeoutMs : 0);
 
     return ret;
 

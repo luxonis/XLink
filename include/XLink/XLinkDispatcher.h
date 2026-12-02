@@ -34,6 +34,17 @@ XLinkError_t DispatcherStartServer(xLinkDesc_t *deviceHandle);
 XLinkError_t DispatcherStartImpl(xLinkDesc_t *deviceHandle, bool server);
 int DispatcherClean(xLinkDeviceHandle_t *deviceHandle);
 int DispatcherDeviceFdDown(xLinkDeviceHandle_t *deviceHandle);
+/**
+ * @brief Makes the link go down at the first failed read of its connection (the peer closed it, or it broke),
+ *        as it does at a failed write. By default a link keeps reading after a failed read.
+ * @return 0 on success, non-zero when the link has no dispatcher
+ */
+int DispatcherStopOnReadError(xLinkDeviceHandle_t *deviceHandle);
+/**
+ * @brief Whether the dispatcher of the connection runs. It ends once the connection is closed (and frees the link).
+ *        A NULL connection has none.
+ */
+int DispatcherIsRunning(void *xLinkFD);
 
 xLinkEvent_t* DispatcherAddEvent(xLinkEventOrigin_t origin, xLinkEvent_t *event);
 xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime);

@@ -68,6 +68,11 @@ xLinkPlatformErrorCode_t XLinkPlatformBootRemote(const deviceDesc_t* deviceDesc,
 xLinkPlatformErrorCode_t XLinkPlatformBootFirmware(const deviceDesc_t* deviceDesc, const char* firmware, size_t length);
 xLinkPlatformErrorCode_t XLinkPlatformConnect(const char* devPathRead, const char* devPathWrite,
                          XLinkProtocol_t *protocol, void** fd);
+// As XLinkPlatformConnect; a TCP/IP connection attempt gives up after timeoutMs, other protocols ignore it
+xLinkPlatformErrorCode_t XLinkPlatformConnectWithTimeout(const char* devPathRead, const char* devPathWrite,
+                         XLinkProtocol_t *protocol, void** fd, unsigned int timeoutMs);
+// TCP/IP only: the connection fails when the other end does not acknowledge for about timeoutMs
+xLinkPlatformErrorCode_t XLinkPlatformSetKeepAlive(xLinkDeviceHandle_t* deviceHandle, unsigned int timeoutMs);
 xLinkPlatformErrorCode_t XLinkPlatformBootBootloader(const char* name, XLinkProtocol_t protocol);
 xLinkPlatformErrorCode_t XLinkPlatformServer(const char* devPathRead, const char* devPathWrite,
                          XLinkProtocol_t *protocol, void** fd);

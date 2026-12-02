@@ -210,6 +210,25 @@ xLinkPlatformErrorCode_t XLinkPlatformConnect(const char* devPathRead, const cha
     }
 }
 
+xLinkPlatformErrorCode_t XLinkPlatformConnectWithTimeout(const char* devPathRead, const char* devPathWrite, XLinkProtocol_t *protocol, void** fd, unsigned int timeoutMs)
+{
+    if(*protocol != X_LINK_TCP_IP) {
+        return XLinkPlatformConnect(devPathRead, devPathWrite, protocol, fd);
+    }
+    if(!XLinkIsProtocolInitialized(*protocol)) {
+        return X_LINK_PLATFORM_DRIVER_NOT_LOADED+*protocol;
+    }
+    return tcpipPlatformConnectWithTimeout(devPathRead, devPathWrite, fd, timeoutMs);
+}
+
+xLinkPlatformErrorCode_t XLinkPlatformSetKeepAlive(xLinkDeviceHandle_t* deviceHandle, unsigned int timeoutMs)
+{
+    if(deviceHandle->protocol != X_LINK_TCP_IP) {
+        return X_LINK_PLATFORM_INVALID_PARAMETERS;
+    }
+    return tcpipPlatformSetKeepAlive(deviceHandle->xLinkFD, timeoutMs);
+}
+
 xLinkPlatformErrorCode_t XLinkPlatformServer(const char* devPathRead, const char* devPathWrite, XLinkProtocol_t *protocol, void** fd)
 {
     switch (*protocol) {

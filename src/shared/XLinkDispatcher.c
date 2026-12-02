@@ -100,8 +100,12 @@ typedef struct {
     localSem_t eventSemaphores[MAXIMUM_SEMAPHORES];
 
     uint32_t dispatcherLinkDown;
-    uint32_t dispatcherDeviceFdDown;
+    volatile uint32_t dispatcherDeviceFdDown;
     uint32_t server;
+    // The link goes down at the first failed read, see DispatcherStopOnReadError()
+    volatile uint32_t stopOnReadError;
+    // The scheduler thread of the slot runs; the slot is not free before it ends
+    volatile uint32_t threadRunning;
 } xLinkSchedulerState_t;
 
 
@@ -153,6 +157,7 @@ static int isEventTypeRequest(xLinkEventPriv_t* event);
 static void postAndMarkEventServed(xLinkEventPriv_t *event);
 static int createUniqueID();
 static int findAvailableScheduler();
+static XLinkError_t dispatcherStartLocked(xLinkDesc_t *link, bool server);
 static xLinkSchedulerState_t* findCorrespondingScheduler(void* xLinkFD);
 
 static int dispatcherRequestServe(xLinkEventPriv_t * event, xLinkSchedulerState_t* curr);
@@ -235,6 +240,17 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
     ASSERT_XLINK(link);
     ASSERT_XLINK(link->deviceHandle.xLinkFD != NULL);
 
+    // Links can start at the same time (one connects while another is accepted): one start at a time picks a free
+    // slot and sets it up, else two starts can take the same slot
+    while(((sem_wait(&addSchedulerSem) == -1) && errno == EINTR))
+        continue;
+    const XLinkError_t rc = dispatcherStartLocked(link, server);
+    sem_post(&addSchedulerSem);
+    return rc;
+}
+
+static XLinkError_t dispatcherStartLocked(xLinkDesc_t *link, bool server)
+{
     pthread_attr_t attr;
     int eventIdx;
     if (numSchedulers >= MAX_SCHEDULERS)
@@ -260,6 +276,8 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
 
     schedulerState[idx].deviceHandle = link->deviceHandle;
     schedulerState[idx].schedulerId = idx;
+    // Until the scheduler thread ends, see findAvailableScheduler()
+    schedulerState[idx].threadRunning = 1;
 
     schedulerState[idx].lQueue.cur = schedulerState[idx].lQueue.q;
     schedulerState[idx].lQueue.curProc = schedulerState[idx].lQueue.q;
@@ -279,10 +297,14 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
 
     if (XLink_sem_init(&schedulerState[idx].addEventSem, 0, 1)) {
         perror("Can't create semaphore\n");
+        schedulerState[idx].threadRunning = 0;
+        schedulerState[idx].schedulerId = -1;
         return -1;
     }
     if (pthread_mutex_init(&(schedulerState[idx].queueMutex), NULL) != 0) {
         perror("pthread_mutex_init error");
+        schedulerState[idx].threadRunning = 0;
+        schedulerState[idx].schedulerId = -1;
         return -1;
     }
     if (XLink_sem_init(&schedulerState[idx].notifyDispatcherSem, 0, 0)) {
@@ -295,11 +317,11 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
     }
     if (pthread_attr_init(&attr) != 0) {
         mvLog(MVLOG_ERROR,"pthread_attr_init error");
+        schedulerState[idx].threadRunning = 0;
+        schedulerState[idx].schedulerId = -1;
         return X_LINK_ERROR;
     }
 
-    while(((sem_wait(&addSchedulerSem) == -1) && errno == EINTR))
-        continue;
     mvLog(MVLOG_DEBUG,"%s() starting a new thread - schedulerId %d \n", __func__, idx);
 
     eventSchedulerContext* ctx = malloc(sizeof(eventSchedulerContext));
@@ -316,6 +338,8 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
             perror("Thread attr destroy failed\n");
         }
         free(ctx);
+        schedulerState[idx].threadRunning = 0;
+        schedulerState[idx].schedulerId = -1;
         return X_LINK_ERROR;
     }
 
@@ -334,8 +358,6 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
     if (pthread_attr_destroy(&attr) != 0) {
         mvLog(MVLOG_ERROR,"pthread_attr_destroy error");
     }
-
-    sem_post(&addSchedulerSem);
 
     return 0;
 }
@@ -356,6 +378,27 @@ int DispatcherDeviceFdDown(xLinkDeviceHandle_t *deviceHandle){
     XLINK_RET_IF(curr == NULL);
 
     return dispatcherDeviceFdDown(curr);
+}
+
+int DispatcherIsRunning(void *xLinkFD){
+    // findCorrespondingScheduler() takes NULL for the only scheduler of a device build: a NULL connection is not a link
+    // of this process, never the first scheduler
+    if (xLinkFD == NULL) {
+        return 0;
+    }
+    return findCorrespondingScheduler(xLinkFD) != NULL;
+}
+
+int DispatcherStopOnReadError(xLinkDeviceHandle_t *deviceHandle){
+    XLINK_RET_IF(deviceHandle == NULL);
+    // A NULL connection is a link that was freed meanwhile, never the first scheduler (see DispatcherIsRunning())
+    XLINK_RET_IF(deviceHandle->xLinkFD == NULL);
+
+    xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
+    XLINK_RET_IF(curr == NULL);
+
+    curr->stopOnReadError = 1;
+    return 0;
 }
 
 xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime)
@@ -782,6 +825,15 @@ static void* eventReader(void* ctx)
             dispatcherFreeEvents(&curr->lQueue, EVENT_PENDING);
             dispatcherFreeEvents(&curr->lQueue, EVENT_BLOCKED);
             XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
+            if (curr->dispatcherDeviceFdDown || curr->stopOnReadError) {
+                // The connection was closed on purpose (DispatcherDeviceFdDown), or it is gone on a link that goes
+                // down then (DispatcherStopOnReadError): stop, else this loop would spin on the dead connection.
+                // The scheduler stops at resetXLink and brings the link down.
+                mvLog(MVLOG_INFO, "Connection of the link is closed, stopping the link");
+                curr->resetXLink = 1;
+                XLink_sem_post(&curr->notifyDispatcherSem);
+                break;
+            }
             continue;
         }
 
@@ -789,6 +841,9 @@ static void* eventReader(void* ctx)
 
         if (event.header.type == XLINK_RESET_REQ) {
             curr->resetXLink = 1;
+            // The scheduler may have answered the reset already and wait for the next event: wake it, so that it sees
+            // resetXLink and brings the link down (closes the connection), which the other end waits for
+            XLink_sem_post(&curr->notifyDispatcherSem);
             mvLog(MVLOG_DEBUG,"Read XLINK_RESET_REQ, stopping eventReader thread.");
         }
     }
@@ -866,6 +921,8 @@ static void* eventSchedulerRun(void* ctx)
         mvLog(MVLOG_INFO,"Scheduler thread stopped");
     }
 
+    // The last access to the slot: from here on a new link can take it
+    curr->threadRunning = 0;
     return NULL;
 }
 
@@ -912,7 +969,8 @@ int findAvailableScheduler()
 {
     int i;
     for (i = 0; i < MAX_SCHEDULERS; i++)
-        if (schedulerState[i].schedulerId == -1)
+        // A cleaned slot is in use until its scheduler thread ends: it still reads the slot while it brings the link down
+        if (schedulerState[i].schedulerId == -1 && !schedulerState[i].threadRunning)
             return i;
     return -1;
 }
@@ -989,7 +1047,12 @@ static int dispatcherResponseServe(xLinkEventPriv_t * event, xLinkSchedulerState
         }
     }
     if (i == MAX_EVENTS) {
-        mvLog(MVLOG_FATAL,"no request for this response: %s %d\n", TypeToStr(event->packet.header.type), event->origin);
+        if (event->packet.header.type == XLINK_RESET_RESP) {
+            // The other end answered a reset and closed the connection; the closed connection ended the reset first
+            mvLog(MVLOG_DEBUG,"no request for this response: %s %d\n", TypeToStr(event->packet.header.type), event->origin);
+        } else {
+            mvLog(MVLOG_FATAL,"no request for this response: %s %d\n", TypeToStr(event->packet.header.type), event->origin);
+        }
         mvLog(MVLOG_DEBUG,"#### (i == MAX_EVENTS) %s %d %d\n", TypeToStr(event->packet.header.type), event->origin, (int)event->packet.header.id);
         for (i = 0; i < MAX_EVENTS; i++)
         {
@@ -1165,7 +1228,11 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
         XLink_sem_destroy(&temp->sem);
         temp++;
     }
+    // Under addSchedulerSem, as the increment when a link starts
+    while(((sem_wait(&addSchedulerSem) == -1) && errno == EINTR))
+        continue;
     numSchedulers--;
+    sem_post(&addSchedulerSem);
 
     XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
 

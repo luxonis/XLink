@@ -5,6 +5,7 @@
 
 #include "tcpip_host.h"
 #include "../PlatformDeviceFd.h"
+#include <climits>
 #include <cstring>
 #include <string>
 #include <ctime>
@@ -47,6 +48,8 @@
 #include <net/if.h>
 #include <ifaddrs.h>
 #include <netinet/tcp.h>
+#include <fcntl.h>
+#include <poll.h>
 using TCPIP_SOCKET = int;
 #define ERRNO_EAGAIN EAGAIN
 #define tcpip_errno errno
@@ -1076,8 +1079,150 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
     return 0;
 }
 
+// Connects sock to addr. A negative timeoutMs waits as long as connect() does (minutes for an address that does not
+// answer), otherwise at most timeoutMs: X_LINK_PLATFORM_TIMEOUT then. The socket stays blocking.
+static int tcpip_connect(TCPIP_SOCKET sock, const struct sockaddr_in* addr, int timeoutMs)
+{
+    if(timeoutMs < 0) {
+        return connect(sock, (const struct sockaddr *) addr, sizeof(*addr)) < 0 ? -1 : 0;
+    }
+
+#if (defined(_WIN32) || defined(_WIN64))
+    u_long nonBlocking = 1;
+    if(ioctlsocket(sock, FIONBIO, &nonBlocking) != 0) {
+        return -1;
+    }
+#else
+    const int flags = fcntl(sock, F_GETFL, 0);
+    if(flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+#endif
+
+    int result = 0;
+    if(connect(sock, (const struct sockaddr *) addr, sizeof(*addr)) < 0) {
+#if (defined(_WIN32) || defined(_WIN64))
+        const bool inProgress = WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+        const bool inProgress = errno == EINPROGRESS;
+#endif
+        if(!inProgress) {
+            result = -1;
+        } else {
+#if (defined(_WIN32) || defined(_WIN64))
+            WSAPOLLFD pfd = {};
+            pfd.fd = sock;
+            pfd.events = POLLWRNORM;
+            const int ready = WSAPoll(&pfd, 1, timeoutMs);
+#else
+            struct pollfd pfd = {};
+            pfd.fd = sock;
+            pfd.events = POLLOUT;
+            int ready;
+            // A signal restarts the wait with the whole timeout; signals are rare enough for that
+            while((ready = poll(&pfd, 1, timeoutMs)) < 0 && errno == EINTR) {
+            }
+#endif
+            if(ready == 0) {
+                result = X_LINK_PLATFORM_TIMEOUT;
+            } else if(ready < 0) {
+                result = -1;
+            } else {
+                // Writable: connected, or the connection failed (refused, unreachable)
+                int error = 0;
+                socklen_t errorLen = sizeof(error);
+                if(getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*) &error, &errorLen) < 0 || error != 0) {
+                    result = -1;
+                }
+            }
+        }
+    }
+
+    // The rest of XLink reads and writes blocking
+#if (defined(_WIN32) || defined(_WIN64))
+    nonBlocking = 0;
+    if(ioctlsocket(sock, FIONBIO, &nonBlocking) != 0 && result == 0) {
+        result = -1;
+    }
+#else
+    if(fcntl(sock, F_SETFL, flags) < 0 && result == 0) {
+        result = -1;
+    }
+#endif
+    return result;
+}
+
+static int tcpip_platform_connect(const char *devPathWrite, void **fd, int timeoutMs);
+
 // TODO add IPv6 to tcpipPlatformConnect()
 int tcpipPlatformConnect(const char *devPathRead, const char *devPathWrite, void **fd)
+{
+    (void) devPathRead;
+    return tcpip_platform_connect(devPathWrite, fd, -1);
+}
+
+int tcpipPlatformConnectWithTimeout(const char *devPathRead, const char *devPathWrite, void **fd, unsigned int timeoutMs)
+{
+    (void) devPathRead;
+    const int timeout = timeoutMs > (unsigned int) INT_MAX ? INT_MAX : (int) timeoutMs;
+    return tcpip_platform_connect(devPathWrite, fd, timeout);
+}
+
+xLinkPlatformErrorCode_t tcpipPlatformSetKeepAlive(void *fdKey, unsigned int timeoutMs)
+{
+    void* tmpsockfd = NULL;
+    if(getPlatformDeviceFdFromKey(fdKey, &tmpsockfd)) {
+        mvLog(MVLOG_ERROR, "Cannot find file descriptor by key");
+        return X_LINK_PLATFORM_ERROR;
+    }
+    TCPIP_SOCKET sock = (TCPIP_SOCKET) (uintptr_t) tmpsockfd;
+
+    int on = 1;
+    if(tcpip_setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
+        mvLog(MVLOG_ERROR, "TCP keepalive could not be enabled");
+        return X_LINK_PLATFORM_ERROR;
+    }
+
+    // An idle connection sends a probe after a third of the timeout, and two more a third apart; without an answer
+    // to them the connection fails after about timeoutMs. The options take whole seconds.
+    int intervalSeconds = (int) (timeoutMs / 3000);
+    if(intervalSeconds < 1) {
+        intervalSeconds = 1;
+    }
+    int probeCount = 2;
+#if defined(TCP_KEEPIDLE)
+    if(tcpip_setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &intervalSeconds, sizeof(intervalSeconds)) < 0) {
+        mvLog(MVLOG_WARN, "TCP_KEEPIDLE could not be set");
+    }
+#elif defined(TCP_KEEPALIVE)
+    // macOS
+    if(tcpip_setsockopt(sock, IPPROTO_TCP, TCP_KEEPALIVE, &intervalSeconds, sizeof(intervalSeconds)) < 0) {
+        mvLog(MVLOG_WARN, "TCP_KEEPALIVE could not be set");
+    }
+#endif
+#if defined(TCP_KEEPINTVL)
+    if(tcpip_setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSeconds, sizeof(intervalSeconds)) < 0) {
+        mvLog(MVLOG_WARN, "TCP_KEEPINTVL could not be set");
+    }
+#endif
+#if defined(TCP_KEEPCNT)
+    if(tcpip_setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount)) < 0) {
+        mvLog(MVLOG_WARN, "TCP_KEEPCNT could not be set");
+    }
+#else
+    (void) probeCount;
+#endif
+#if defined(TCP_USER_TIMEOUT)
+    // Keepalive probes only go out on an idle connection: sent data that stays unacknowledged this long fails it too
+    unsigned int userTimeoutMs = timeoutMs;
+    if(tcpip_setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs)) < 0) {
+        mvLog(MVLOG_WARN, "TCP_USER_TIMEOUT could not be set");
+    }
+#endif
+    return X_LINK_PLATFORM_SUCCESS;
+}
+
+static int tcpip_platform_connect(const char *devPathWrite, void **fd, int timeoutMs)
 {
     if (!devPathWrite || !fd) {
         return X_LINK_PLATFORM_INVALID_PARAMETERS;
@@ -1141,10 +1286,11 @@ int tcpipPlatformConnect(const char *devPathRead, const char *devPathWrite, void
     }
 #endif
 
-    if(connect(sock, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0)
+    const int connectStatus = tcpip_connect(sock, &serv_addr, timeoutMs);
+    if(connectStatus != 0)
     {
         tcpip_close_socket(sock);
-        return -1;
+        return connectStatus;
     }
 
     // Store the socket and create a "unique" key instead

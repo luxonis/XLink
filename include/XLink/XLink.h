@@ -44,6 +44,17 @@ XLinkError_t XLinkServer(XLinkHandler_t* handler, const char* deviceId, XLinkDev
 XLinkError_t XLinkServerOnly(XLinkHandler_t* handler);
 
 /**
+ * @brief Accepts one connection, as XLinkServerOnly, but closes it again when the client does not ping within
+ * pingTimeoutMs, so that a client that connects and goes silent does not hold up the server. Waiting for the
+ * connection itself has no time limit. Calls on different ports may run at the same time; a call must not run at
+ * the same time as XLinkServerOnly, which takes any client's ping.
+ * @param[in,out] handler - XLink communication parameters; linkId receives the id of the new link
+ * @param[in] pingTimeoutMs - how long a connected client has to send its first ping
+ * @return Status code of the operation: X_LINK_SUCCESS (0) for success, X_LINK_TIMEOUT when the client did not ping
+ */
+XLinkError_t XLinkServerOnlyWithTimeout(XLinkHandler_t* handler, unsigned int pingTimeoutMs);
+
+/**
  * @brief Starts discovery service with given description of itself
  * @param deviceId[in] Id to respond with
  * @param state[in] State to respond with
@@ -157,6 +168,28 @@ XLinkError_t XLinkSearchForDevices(const deviceDesc_t in_deviceRequirements,
  * @return Status code of the operation: X_LINK_SUCCESS (0) for success
  */
 XLinkError_t XLinkConnect(XLinkHandler_t* handler);
+
+/**
+ * @brief Connects as XLinkConnect, but gives up after timeoutMs. For TCP/IP the time limit covers the connection and
+ * the server's answer to the first ping; without it, connecting to an address where nothing answers blocks for
+ * minutes. Other protocols only limit the wait for the answer to the ping.
+ * @param[in,out] handler - XLink communication parameters (file path name for underlying layer)
+ * @param[in] timeoutMs - time limit in milliseconds
+ * @return Status code of the operation: X_LINK_SUCCESS (0) for success, X_LINK_TIMEOUT when the time ran out
+ */
+XLinkError_t XLinkConnectWithTimeout(XLinkHandler_t* handler, unsigned int timeoutMs);
+
+/**
+ * @brief TCP/IP links: makes the link go down (link-down callbacks run, calls on the link fail) when its connection
+ * closes or breaks, and when the other end stops acknowledging for about timeoutMs (a powered off device, a pulled
+ * cable). Without it, a link goes down only when a write fails: a link that only reads keeps reading on a closed
+ * connection, and a dead TCP peer is noticed after minutes, or never on an idle link. Turns on TCP keepalive and,
+ * where available (Linux), TCP_USER_TIMEOUT for data in flight.
+ * @param[in] id - link Id obtained from XLinkConnect or XLinkServerOnly in the handler parameter
+ * @param[in] timeoutMs - time limit in milliseconds; keepalive counts in whole seconds
+ * @return Status code of the operation: X_LINK_SUCCESS (0) for success, X_LINK_ERROR for a link that is not TCP/IP
+ */
+XLinkError_t XLinkSetKeepAlive(linkId_t id, unsigned int timeoutMs);
 
 /**
  * @brief Puts device into bootloader mode
