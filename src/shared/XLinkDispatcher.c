@@ -92,6 +92,7 @@ typedef struct {
     XLink_sem_t addEventSem;
     XLink_sem_t notifyDispatcherSem;
     volatile uint32_t resetXLink;
+    uint32_t addEventThreads;
     uint32_t semaphores;
     pthread_t xLinkThreadId;
 
@@ -125,6 +126,8 @@ static pthread_mutex_t unique_id_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t clean_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t reset_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t num_schedulers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t add_event_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t add_event_cond = PTHREAD_COND_INITIALIZER;
 // ------------------------------------
 // Global fields declaration. End.
 // ------------------------------------
@@ -140,6 +143,9 @@ static int pthread_t_compare(pthread_t a, pthread_t b);
 
 static XLink_sem_t* createSem(xLinkSchedulerState_t* curr);
 static XLink_sem_t* getSem(pthread_t threadId, xLinkSchedulerState_t *curr);
+
+static int addEventEnter(xLinkSchedulerState_t* curr);
+static int addEventLeave(xLinkSchedulerState_t* curr);
 
 #if (defined(_WIN32) || defined(_WIN64))
 static void* __cdecl eventReader(void* ctx);
@@ -363,7 +369,7 @@ xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event
     xLinkSchedulerState_t* curr = findCorrespondingScheduler(event->deviceHandle.xLinkFD);
     XLINK_RET_ERR_IF(curr == NULL, NULL);
 
-    if(curr->resetXLink) {
+    if (addEventEnter(curr)) {
         return NULL;
     }
     mvLog(MVLOG_DEBUG, "Receiving event %s %d\n", TypeToStr(event->header.type), origin);
@@ -372,6 +378,7 @@ xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event
         continue;
     if (rc) {
         mvLog(MVLOG_ERROR,"can't wait semaphore\n");
+        addEventLeave(curr);
         return NULL;
     }
 
@@ -389,6 +396,7 @@ xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event
                 mvLog(MVLOG_ERROR,"can't post semaphore\n");
             }
 
+            addEventLeave(curr);
             return NULL;
         }
         const uint32_t tmpMoveSem = event->header.flags.bitField.moveSemantic;
@@ -404,6 +412,7 @@ xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event
     if (XLink_sem_post(&curr->notifyDispatcherSem)) {
         mvLog(MVLOG_ERROR, "can't post semaphore\n");
     }
+    addEventLeave(curr);
     return ev;
 }
 xLinkEvent_t* DispatcherAddEvent(xLinkEventOrigin_t origin, xLinkEvent_t *event)
@@ -678,6 +687,29 @@ static XLink_sem_t* getSem(pthread_t threadId, xLinkSchedulerState_t *curr)
         temp++;
     }
     return NULL;
+}
+
+static int addEventEnter(xLinkSchedulerState_t* curr)
+{
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&add_event_mutex) != 0, -1);
+    int rc = -1;
+    if (!curr->resetXLink) {
+        curr->addEventThreads++;
+        rc = 0;
+    }
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&add_event_mutex) != 0, -1);
+
+    return rc;
+}
+
+static int addEventLeave(xLinkSchedulerState_t* curr)
+{
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&add_event_mutex) != 0, -1);
+    curr->addEventThreads--;
+    int rc = pthread_cond_broadcast(&add_event_cond);
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&add_event_mutex) != 0, -1);
+
+    return rc;
 }
 
 #if (defined(_WIN32) || defined(_WIN64))
@@ -1077,7 +1109,17 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
     dispatcherFreeEvents(&curr->lQueue, EVENT_BLOCKED);
 
     curr->schedulerId = -1;
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
+
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&add_event_mutex) != 0, 1);
     curr->resetXLink = 1;
+    while (curr->addEventThreads > 0) {
+        if (pthread_cond_wait(&add_event_cond, &add_event_mutex) != 0) {
+            break;
+        }
+    }
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&add_event_mutex) != 0, 1);
+
     XLink_sem_destroy(&curr->addEventSem);
     XLink_sem_destroy(&curr->notifyDispatcherSem);
     localSem_t* temp = curr->eventSemaphores;
@@ -1088,8 +1130,6 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
         temp++;
     }
     numSchedulers--;
-
-    XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
 
     mvLog(MVLOG_INFO, "Clean Dispatcher Successfully...");
     if(pthread_mutex_unlock(&clean_mutex) != 0) {
