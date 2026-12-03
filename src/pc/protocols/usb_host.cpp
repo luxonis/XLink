@@ -3,7 +3,6 @@
 
 // std
 #include <mutex>
-#include <condition_variable>
 #include <unordered_map>
 #include <algorithm>
 #include <string>
@@ -68,10 +67,6 @@ static constexpr int USB_EP_ENDPOINT_DEVICE_IN = 0x84;
 static constexpr int USB_EP_ENDPOINT_DEVICE_OUT = 0x04;
 
 static constexpr int XLINK_USB_DATA_TIMEOUT = 0;
-
-static std::mutex usbTransferMutex;
-static std::condition_variable usbTransferDone;
-static std::unordered_map<void*, int> usbTransfersInFlight;
 
 static unsigned int bulk_chunklen = DEFAULT_CHUNKSZ;
 static int write_timeout = DEFAULT_WRITE_TIMEOUT;
@@ -1024,67 +1019,66 @@ xLinkPlatformErrorCode_t usbLinkBootBootloader(const char *path) {
     return X_LINK_PLATFORM_SUCCESS;
 }
 
-namespace {
-
-class UsbTransferHandle {
-   public:
-    explicit UsbTransferHandle(void* key) : fdKey(key) {
-        std::lock_guard<std::mutex> lock(usbTransferMutex);
-        void* fd = nullptr;
-        if(getPlatformDeviceFdFromKey(fdKey, &fd) == 0) {
-            handle = static_cast<libusb_device_handle*>(fd);
-            usbTransfersInFlight[fdKey]++;
-        }
-    }
-
-    ~UsbTransferHandle() {
-        if(handle == nullptr) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(usbTransferMutex);
-        auto it = usbTransfersInFlight.find(fdKey);
-        if(it != usbTransfersInFlight.end() && --it->second == 0) {
-            usbTransfersInFlight.erase(it);
-            usbTransferDone.notify_all();
-        }
-    }
-
-    UsbTransferHandle(const UsbTransferHandle&) = delete;
-    UsbTransferHandle& operator=(const UsbTransferHandle&) = delete;
-
-    libusb_device_handle* get() const {
-        return handle;
-    }
-
-   private:
-    void* fdKey;
-    libusb_device_handle* handle = nullptr;
-};
-
-}
-
-static void usbLinkClose(XLinkProtocol_t protocol, libusb_device_handle *f, void *fdKey)
+static void usbLinkReleaseInterface(XLinkProtocol_t protocol, libusb_device_handle *f)
 {
-
     if (protocol == X_LINK_USB_EP){
         libusb_release_interface(f, USB_EP_INTERFACE_DEVICE);
     } else {
         libusb_release_interface(f, USB_VSC_INTERFACE);
     }
+}
+
+void usbLinkClose(XLinkProtocol_t protocol, libusb_device_handle *f)
+{
+    usbLinkReleaseInterface(protocol, f);
+    libusb_close(f);
+}
 
 #ifdef _WIN32
-    {
-        constexpr std::chrono::milliseconds transferTimeout{1000};
-        std::unique_lock<std::mutex> lock(usbTransferMutex);
-        if(!usbTransferDone.wait_for(lock, transferTimeout, [fdKey] { return usbTransfersInFlight.count(fdKey) == 0; })) {
-            mvLog(MVLOG_WARN, "USB transfers still running after %lld ms, closing the USB handle", static_cast<long long>(transferTimeout.count()));
-        }
-    }
-#else
-    (void)fdKey;
+// On Windows, a transfer that completes after libusb_close() reads the freed handle (winusb_copy_transfer_data),
+// so the last of the reads, writes and the close that use a handle closes it.
+struct UsbHandleUse {
+    int transfers = 0;
+    bool closePending = false;
+};
+static std::mutex usbHandleUsesMutex;
+static std::unordered_map<libusb_device_handle*, UsbHandleUse> usbHandleUses;
 #endif
 
-    libusb_close(f);
+static libusb_device_handle* usbHandleAcquire(void* fdKey)
+{
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(usbHandleUsesMutex);
+#endif
+    void* fd = NULL;
+    if(getPlatformDeviceFdFromKey(fdKey, &fd)){
+        return NULL;
+    }
+    libusb_device_handle* handle = (libusb_device_handle*) fd;
+#ifdef _WIN32
+    usbHandleUses[handle].transfers++;
+#endif
+    return handle;
+}
+
+static void usbHandleRelease(libusb_device_handle* handle)
+{
+#ifdef _WIN32
+    bool closeNow = false;
+    {
+        std::lock_guard<std::mutex> lock(usbHandleUsesMutex);
+        auto it = usbHandleUses.find(handle);
+        if(it != usbHandleUses.end() && --it->second.transfers == 0) {
+            closeNow = it->second.closePending;
+            usbHandleUses.erase(it);
+        }
+    }
+    if(closeNow) {
+        libusb_close(handle);
+    }
+#else
+    (void)handle;
+#endif
 }
 
 extern int usbFdWrite;
@@ -1261,20 +1255,34 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
     }
 #endif
 
+#ifdef _WIN32
+    std::unique_lock<std::mutex> usesLock(usbHandleUsesMutex);
+#endif
     void* tmpUsbHandle = NULL;
-    {
-        std::lock_guard<std::mutex> transferLock(usbTransferMutex);
-        if(getPlatformDeviceFdFromKey(fdKey, &tmpUsbHandle)){
-            mvLog(MVLOG_FATAL, "Cannot find USB Handle by key: %" PRIxPTR, (uintptr_t) fdKey);
-            return -1;
-        }
-
-        if(destroyPlatformDeviceFdKey(fdKey)){
-            mvLog(MVLOG_FATAL, "Cannot destroy USB Handle key: %" PRIxPTR, (uintptr_t) fdKey);
-            return -1;
-        }
+    if(getPlatformDeviceFdFromKey(fdKey, &tmpUsbHandle)){
+        mvLog(MVLOG_FATAL, "Cannot find USB Handle by key: %" PRIxPTR, (uintptr_t) fdKey);
+        return -1;
     }
-    usbLinkClose(protocol, (libusb_device_handle *) tmpUsbHandle, fdKey);
+
+    if(destroyPlatformDeviceFdKey(fdKey)){
+        mvLog(MVLOG_FATAL, "Cannot destroy USB Handle key: %" PRIxPTR, (uintptr_t) fdKey);
+        return -1;
+    }
+#ifdef _WIN32
+    libusb_device_handle* usbHandle = (libusb_device_handle *) tmpUsbHandle;
+    usbLinkReleaseInterface(protocol, usbHandle);  // Cancels the transfers in flight
+    auto use = usbHandleUses.find(usbHandle);
+    const bool closeNow = use == usbHandleUses.end();
+    if(!closeNow) {
+        use->second.closePending = true;
+    }
+    usesLock.unlock();
+    if(closeNow) {
+        libusb_close(usbHandle);
+    }
+#else
+    usbLinkClose(protocol, (libusb_device_handle *) tmpUsbHandle);
+#endif
 
 #endif  /*USE_USB_VSC*/
     return -1;
@@ -1439,17 +1447,18 @@ int usbPlatformRead(XLinkProtocol_t protocol, void* fdKey, void* data, int size)
         rc = -1;
 #endif
     } else {
-        UsbTransferHandle usbHandle(fdKey);
-        if(usbHandle.get() == nullptr){
+        libusb_device_handle* usbHandle = usbHandleAcquire(fdKey);
+        if(usbHandle == NULL){
             mvLog(MVLOG_FATAL, "Cannot find file descriptor by key: %" PRIxPTR, (uintptr_t) fdKey);
             return -1;
         }
 
         if(protocol == X_LINK_USB_EP) {
-            rc = usb_read(usbHandle.get(), data, size, USB_EP_ENDPOINT_DEVICE_IN);
+            rc = usb_read(usbHandle, data, size, USB_EP_ENDPOINT_DEVICE_IN);
         } else {
-            rc = usb_read(usbHandle.get(), data, size, USB_VSC_ENDPOINT_IN);
+            rc = usb_read(usbHandle, data, size, USB_VSC_ENDPOINT_IN);
         }
+        usbHandleRelease(usbHandle);
     }
 #endif  /*USE_USB_VSC*/
     return rc;
@@ -1506,17 +1515,18 @@ int usbPlatformWrite(XLinkProtocol_t protocol, void *fdKey, void *data, int size
         rc = -1;
 #endif
     } else {
-        UsbTransferHandle usbHandle(fdKey);
-        if(usbHandle.get() == nullptr){
+        libusb_device_handle* usbHandle = usbHandleAcquire(fdKey);
+        if(usbHandle == NULL){
             mvLog(MVLOG_FATAL, "Cannot find file descriptor by key: %" PRIxPTR, (uintptr_t) fdKey);
             return -1;
         }
 
         if(protocol == X_LINK_USB_EP){
-            rc = usb_write(usbHandle.get(), data, size, USB_EP_ENDPOINT_DEVICE_OUT);
+            rc = usb_write(usbHandle, data, size, USB_EP_ENDPOINT_DEVICE_OUT);
         } else {
-            rc = usb_write(usbHandle.get(), data, size, USB_VSC_ENDPOINT_OUT);
+            rc = usb_write(usbHandle, data, size, USB_VSC_ENDPOINT_OUT);
         }
+        usbHandleRelease(usbHandle);
     }
 #endif  /*USE_USB_VSC*/
     return rc;
