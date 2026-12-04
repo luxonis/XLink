@@ -64,6 +64,7 @@ static constexpr int USB_EP_INTERFACE_DEVICE = 3;
 static constexpr int USB_EP_ENDPOINT_GATE_IN = 0x83;
 static constexpr int USB_EP_ENDPOINT_GATE_OUT = 0x03;
 static constexpr uint32_t USB_GATE_READ_CHUNK_SIZE = 1024 * 1024;
+static constexpr uint32_t USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE = 1024;
 static constexpr int USB_EP_ENDPOINT_DEVICE_IN = 0x84;
 static constexpr int USB_EP_ENDPOINT_DEVICE_OUT = 0x04;
 
@@ -674,6 +675,11 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
         libusb_close(handle);
         return (libusb_error) libusb_rc;
     }
+    if (transferred != sizeof(usbGateResponse) || usbGateResponse.RequestNum != 0 || usbGateResponse.RequestSize < sizeof(GateResponse)
+        || usbGateResponse.RequestSize > USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
+    }
 
     std::vector<uint8_t> respBuffer;
     respBuffer.resize(usbGateResponse.RequestSize);
@@ -681,6 +687,10 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
     if (libusb_rc != 0) {
         libusb_close(handle);
         return (libusb_error) libusb_rc;
+    }
+    if (transferred != (int)usbGateResponse.RequestSize) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
     }
 
 
@@ -1600,14 +1610,12 @@ static int gateExchange(libusb_device_handle *handle, uint32_t requestId, const 
     }
 
     unsigned char *body = responseBuffer ? (unsigned char*)responseBuffer(userData, header.RequestSize) : NULL;
-    std::vector<unsigned char> discarded;
-    if (body == NULL) {
-        discarded.resize((std::min)(header.RequestSize, USB_GATE_READ_CHUNK_SIZE));
-    }
+    unsigned char discarded[64 * 1024];
+    const uint32_t chunkLimit = body ? USB_GATE_READ_CHUNK_SIZE : (uint32_t)sizeof(discarded);
     uint32_t offset = 0;
     while (offset < header.RequestSize) {
-        int chunk = (int)(std::min)(header.RequestSize - offset, USB_GATE_READ_CHUNK_SIZE);
-        unsigned char *destination = body ? body + offset : discarded.data();
+        int chunk = (int)(std::min)(header.RequestSize - offset, chunkLimit);
+        unsigned char *destination = body ? body + offset : discarded;
         rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_IN, destination, chunk, &transferred, timeout);
         if (rc != LIBUSB_SUCCESS) {
             return rc;
