@@ -93,6 +93,8 @@ int XLinkPlatformWriteFd(xLinkDeviceHandle_t *deviceHandle, const long fd, void 
 int XLinkPlatformRead(xLinkDeviceHandle_t *deviceHandle, void *data, int size, long *fd);
 int XLinkPlatformGateWrite(const char *name, void *data, int size, int timeout);
 int XLinkPlatformGateRead(const char *name, void *data, int size, int timeout);
+int XLinkPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                              XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout);
 
 void* XLinkPlatformAllocateData(uint32_t size, uint32_t alignment);
 void XLinkPlatformDeallocateData(void *ptr, uint32_t size, uint32_t alignment);
