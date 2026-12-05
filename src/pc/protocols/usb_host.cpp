@@ -1224,6 +1224,11 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
         mvLog(MVLOG_FATAL, "Cannot find USB Handle by key: %" PRIxPTR, (uintptr_t) fdKey);
         return -1;
     }
+
+    if(destroyPlatformDeviceFdKey(fdKey)){
+        mvLog(MVLOG_FATAL, "Cannot destroy USB Handle key: %" PRIxPTR, (uintptr_t) fdKey);
+        return -1;
+    }
     bool lent = false;
     {
         std::lock_guard<std::mutex> lock(lentMutex);
@@ -1235,11 +1240,6 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
         }
     }
     if(!lent) usbLinkClose(protocol, (libusb_device_handle *) tmpUsbHandle);
-
-    if(destroyPlatformDeviceFdKey(fdKey)){
-        mvLog(MVLOG_FATAL, "Cannot destroy USB Handle key: %" PRIxPTR, (uintptr_t) fdKey);
-        return -1;
-    }
 
 #endif  /*USE_USB_VSC*/
     return -1;
