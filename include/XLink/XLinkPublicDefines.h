@@ -163,6 +163,13 @@ typedef struct XLinkProf_t
     float totalBootTime;
 } XLinkProf_t;
 
+typedef struct {
+    const void* data;
+    uint32_t size;
+} XLinkGateRequestPart_t;
+
+typedef void* (*XLinkGateResponseBuffer_t)(void* userData, uint32_t size);
+
 typedef struct XLinkGlobalHandler_t
 {
     int profEnable;

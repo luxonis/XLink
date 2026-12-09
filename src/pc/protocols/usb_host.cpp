@@ -63,6 +63,8 @@ static constexpr int USB_EP_INTERFACE_GATE = 2;
 static constexpr int USB_EP_INTERFACE_DEVICE = 3;
 static constexpr int USB_EP_ENDPOINT_GATE_IN = 0x83;
 static constexpr int USB_EP_ENDPOINT_GATE_OUT = 0x03;
+static constexpr uint32_t USB_GATE_READ_CHUNK_SIZE = 1024 * 1024;
+static constexpr uint32_t USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE = 1024;
 static constexpr int USB_EP_ENDPOINT_DEVICE_IN = 0x84;
 static constexpr int USB_EP_ENDPOINT_DEVICE_OUT = 0x04;
 
@@ -673,6 +675,11 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
         libusb_close(handle);
         return (libusb_error) libusb_rc;
     }
+    if (transferred != sizeof(usbGateResponse) || usbGateResponse.RequestNum != 0 || usbGateResponse.RequestSize < sizeof(GateResponse)
+        || usbGateResponse.RequestSize > USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
+    }
 
     std::vector<uint8_t> respBuffer;
     respBuffer.resize(usbGateResponse.RequestSize);
@@ -680,6 +687,10 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
     if (libusb_rc != 0) {
         libusb_close(handle);
         return (libusb_error) libusb_rc;
+    }
+    if (transferred != (int)usbGateResponse.RequestSize) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
     }
 
 
@@ -1631,6 +1642,91 @@ int usbPlatformGateWrite(const char *name, void *data, int size, int timeout)
 
     rc = libusb_bulk_transfer(gate_dev_handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)data, size, &rc, timeout);
     
+    libusb_close(gate_dev_handle);
+
+    return rc;
+}
+
+static int gateExchange(libusb_device_handle *handle, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                        XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    uint64_t requestSize = 0;
+    for (int i = 0; i < requestPartCount; i++) {
+        requestSize += requestParts[i].size;
+    }
+    if (requestSize > UINT32_MAX) {
+        return LIBUSB_ERROR_INVALID_PARAM;
+    }
+
+    USBGateRequest header = {requestId, (uint32_t)requestSize};
+    int transferred = 0;
+    int rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)&header, sizeof(header), &transferred, timeout);
+    for (int i = 0; rc == LIBUSB_SUCCESS && i < requestPartCount; i++) {
+        if (requestParts[i].size > 0) {
+            rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)requestParts[i].data, (int)requestParts[i].size, &transferred, timeout);
+        }
+    }
+    if (rc == LIBUSB_SUCCESS) {
+        rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_IN, (unsigned char*)&header, sizeof(header), &transferred, responseTimeout);
+    }
+    if (rc != LIBUSB_SUCCESS) {
+        return rc;
+    }
+    if (transferred != sizeof(header)) {
+        return LIBUSB_ERROR_IO;
+    }
+    *responseId = header.RequestNum;
+    if (header.RequestSize == 0) {
+        return LIBUSB_SUCCESS;
+    }
+
+    unsigned char *body = responseBuffer ? (unsigned char*)responseBuffer(userData, header.RequestSize) : NULL;
+    unsigned char discarded[64 * 1024];
+    const uint32_t chunkLimit = body ? USB_GATE_READ_CHUNK_SIZE : (uint32_t)sizeof(discarded);
+    uint32_t offset = 0;
+    while (offset < header.RequestSize) {
+        int chunk = (int)(std::min)(header.RequestSize - offset, chunkLimit);
+        unsigned char *destination = body ? body + offset : discarded;
+        rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_IN, destination, chunk, &transferred, timeout);
+        if (rc != LIBUSB_SUCCESS) {
+            return rc;
+        }
+        if (transferred <= 0) {
+            return LIBUSB_ERROR_IO;
+        }
+        offset += (uint32_t)transferred;
+    }
+    return body ? LIBUSB_SUCCESS : LIBUSB_ERROR_NO_MEM;
+}
+
+int usbPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                            XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    std::lock_guard<std::mutex> l(mutex);
+
+    if (context == nullptr || responseId == nullptr || (requestParts == nullptr && requestPartCount > 0)) return -1;
+
+    libusb_device *gate_dev = NULL;
+    auto refRc = refLibusbDeviceByNameWithInterface(name, USB_EP_INTERFACE_GATE, &gate_dev);
+    if (refRc != X_LINK_PLATFORM_SUCCESS || gate_dev == NULL) {
+        return LIBUSB_ERROR_NO_DEVICE;
+    }
+
+    libusb_device_handle *gate_dev_handle = NULL;
+    int rc = libusb_open(gate_dev, &gate_dev_handle);
+    libusb_unref_device(gate_dev);
+    if (rc != LIBUSB_SUCCESS) {
+        return rc;
+    }
+
+    rc = libusb_set_auto_detach_kernel_driver(gate_dev_handle, 1);
+    if (rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_NOT_SUPPORTED) {
+        rc = libusb_claim_interface(gate_dev_handle, USB_EP_INTERFACE_GATE);
+    }
+    if (rc == LIBUSB_SUCCESS) {
+        rc = gateExchange(gate_dev_handle, requestId, requestParts, requestPartCount, responseId, responseBuffer, userData, timeout, responseTimeout);
+    }
+
     libusb_close(gate_dev_handle);
 
     return rc;

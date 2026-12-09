@@ -316,6 +316,8 @@ XLinkError_t XLinkWriteData_(streamId_t streamId, const uint8_t* buffer, int siz
  */
 XLinkError_t XLinkGateWrite(const char *name, void *data, int size, int timeout);
 XLinkError_t XLinkGateRead(const char *name, void *data, int size, int timeout);
+XLinkError_t XLinkGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                               XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout);
 
 /**
  * @brief Sends a package to initiate the writing of a file descriptor
