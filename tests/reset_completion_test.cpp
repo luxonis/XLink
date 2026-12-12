@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 
 extern "C" {
@@ -30,10 +31,27 @@ struct Peer {
     bool acknowledged = false;
     unsigned resets = 0;
     unsigned closes = 0;
+    bool incoming = false;
+    std::promise<void> readerDone;
 } peer;
 
 int sendReset(xLinkEvent_t* event, XLinkTimespec*) {
     std::unique_lock<std::mutex> lock(peer.mutex);
+    if(peer.incoming) {
+        if(event->header.type == XLINK_PING_RESP) {
+            // Keep the sender busy until the reader has queued the reset and exited.
+            peer.response.header.type = XLINK_RESET_REQ;
+            peer.responseReady = true;
+            peer.changed.notify_all();
+            lock.unlock();
+            require(peer.readerDone.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready, "Reset reader did not exit");
+        } else {
+            require(!peer.closed, "Reset acknowledgment sent after closing the connection");
+            require(event->header.type == XLINK_RESET_RESP && event->header.flags.bitField.ack, "Expected reset acknowledgment");
+            ++peer.resets;
+        }
+        return 0;
+    }
     require(event->header.type == XLINK_RESET_REQ, "Unexpected request reached the reset peer");
     ++peer.resets;
     if(peer.acknowledge) {
@@ -57,6 +75,13 @@ int receiveResponse(xLinkEvent_t* event) {
     peer.changed.wait(lock, [] { return peer.responseReady || peer.closed; });
     if(!peer.responseReady) return -1;
     *event = peer.response;
+    if(peer.incoming && event->header.type == XLINK_RESET_REQ) {
+        // libc++'s set_value_at_thread_exit requires a std::thread. XLink starts a pthread.
+        struct NotifyOnExit {
+            ~NotifyOnExit() { peer.readerDone.set_value(); }
+        };
+        thread_local NotifyOnExit notify;
+    }
     peer.responseReady = false;
     return 0;
 }
@@ -79,9 +104,10 @@ void closePeer(xLinkDeviceHandle_t*) {
 }
 
 int main(int argc, char** argv) {
-    require(argc == 1 || argc == 4, "Expected server/client, timed/untimed and ack/silent arguments");
+    require(argc == 1 || argc == 4, "Expected server/client, timed/untimed and ack/silent/incoming arguments");
     const bool server = argc == 1 || std::strcmp(argv[1], "server") == 0;
     const bool timed = argc == 1 || std::strcmp(argv[2], "timed") == 0;
+    peer.incoming = argc == 4 && std::strcmp(argv[3], "incoming") == 0;
     peer.server = server;
     peer.acknowledge = argc == 1 || std::strcmp(argv[3], "ack") == 0;
     require(timed || peer.acknowledge, "An untimed silent-peer test cannot finish");
@@ -108,6 +134,19 @@ int main(int argc, char** argv) {
         std::unique_lock<std::mutex> lock(peer.mutex);
         require(peer.changed.wait_for(lock, std::chrono::seconds(2), [] { return peer.receives != 0; }),
                 "Dispatcher reader did not start");
+    }
+
+    if(peer.incoming) {
+        std::unique_lock<std::mutex> lock(peer.mutex);
+        peer.response.deviceHandle = link.deviceHandle;
+        peer.response.header.type = XLINK_PING_REQ;
+        peer.responseReady = true;
+        peer.changed.notify_all();
+        lock.unlock();
+        require(XLink_sem_wait(&link.dispatcherClosedSem) == 0, "Failed waiting for dispatcher shutdown");
+        lock.lock();
+        require(peer.resets == 1 && peer.closes == 1, "Remote reset must be acknowledged once before closing");
+        return 0;
     }
 
     const auto actual = timed ? XLinkResetRemoteTimeout(0, 100) : XLinkResetRemote(0);
