@@ -805,11 +805,15 @@ static void* eventReader(void* ctx)
             continue;
         }
 
-        DispatcherAddEvent(EVENT_REMOTE, &event);
-
+        xLinkEvent_t* queued = DispatcherAddEvent(EVENT_REMOTE, &event);
         if (event.header.type == XLINK_RESET_REQ) {
-            curr->resetXLink = 1;
-            mvLog(MVLOG_DEBUG,"Read XLINK_RESET_REQ, stopping eventReader thread.");
+            // The sender must acknowledge the queued request before stopping. Setting
+            // resetXLink here can drop the reply or leave the sender asleep after it.
+            if (!queued) {
+                curr->resetXLink = 1;
+                XLink_sem_post(&curr->notifyDispatcherSem);
+            }
+            break;
         }
     }
 
@@ -1392,6 +1396,7 @@ static XLinkError_t sendEvents(xLinkSchedulerState_t* curr) {
 
         releaseRetiredLeases(&retired);
         if (origin == EVENT_REMOTE){
+            if (event->packet.header.type == XLINK_RESET_REQ) curr->resetXLink = 1;
             event->isServed = EVENT_SERVED;
         }
     }
