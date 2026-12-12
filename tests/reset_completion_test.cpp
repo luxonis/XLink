@@ -6,6 +6,10 @@
 #include <future>
 #include <mutex>
 
+#ifdef XLINK_TEST_DELAY_RESET_READER
+#include <pthread.h>
+#endif
+
 extern "C" {
 #include "XLink/XLink.h"
 #include "XLink/XLinkDispatcherImpl.h"
@@ -32,8 +36,41 @@ struct Peer {
     unsigned resets = 0;
     unsigned closes = 0;
     bool incoming = false;
+    bool fastReply = false;
+    bool readerPaused = false;
     std::promise<void> readerDone;
 } peer;
+
+#ifdef XLINK_TEST_DELAY_RESET_READER
+// Preempt the reader immediately after it wakes the sender. The sender must finish
+// the reset and join the reader without waiting for another event from it.
+thread_local unsigned postsBeforePause = 0;
+thread_local bool sentResetReply = false;
+std::promise<void> joiningReader;
+auto senderStopped = joiningReader.get_future();
+
+extern "C" int __real_XLink_sem_post(XLink_sem_t*);
+extern "C" int __real_pthread_join(pthread_t, void**);
+
+extern "C" int __wrap_XLink_sem_post(XLink_sem_t* sem) {
+    const int result = __real_XLink_sem_post(sem);
+    if(postsBeforePause && --postsBeforePause == 0) {
+        require(senderStopped.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                "Sender did not stop after replying to the reset");
+        std::lock_guard<std::mutex> lock(peer.mutex);
+        peer.readerPaused = true;
+    }
+    return result;
+}
+
+extern "C" int __wrap_pthread_join(pthread_t thread, void** result) {
+    if(sentResetReply) {
+        sentResetReply = false;
+        joiningReader.set_value();
+    }
+    return __real_pthread_join(thread, result);
+}
+#endif
 
 int sendReset(xLinkEvent_t* event, XLinkTimespec*) {
     std::unique_lock<std::mutex> lock(peer.mutex);
@@ -49,6 +86,9 @@ int sendReset(xLinkEvent_t* event, XLinkTimespec*) {
             require(!peer.closed, "Reset acknowledgment sent after closing the connection");
             require(event->header.type == XLINK_RESET_RESP && event->header.flags.bitField.ack, "Expected reset acknowledgment");
             ++peer.resets;
+#ifdef XLINK_TEST_DELAY_RESET_READER
+            sentResetReply = peer.fastReply;
+#endif
         }
         return 0;
     }
@@ -76,6 +116,10 @@ int receiveResponse(xLinkEvent_t* event) {
     if(!peer.responseReady) return -1;
     *event = peer.response;
     if(peer.incoming && event->header.type == XLINK_RESET_REQ) {
+#ifdef XLINK_TEST_DELAY_RESET_READER
+        // DispatcherAddEvent releases addEventSem, then posts notifyDispatcherSem.
+        if(peer.fastReply) postsBeforePause = 2;
+#endif
         // libc++'s set_value_at_thread_exit requires a std::thread. XLink starts a pthread.
         struct NotifyOnExit {
             ~NotifyOnExit() { peer.readerDone.set_value(); }
@@ -104,10 +148,11 @@ void closePeer(xLinkDeviceHandle_t*) {
 }
 
 int main(int argc, char** argv) {
-    require(argc == 1 || argc == 4, "Expected server/client, timed/untimed and ack/silent/incoming arguments");
+    require(argc == 1 || argc == 4, "Expected server/client, timed/untimed and ack/silent/incoming/fast-reply arguments");
     const bool server = argc == 1 || std::strcmp(argv[1], "server") == 0;
     const bool timed = argc == 1 || std::strcmp(argv[2], "timed") == 0;
-    peer.incoming = argc == 4 && std::strcmp(argv[3], "incoming") == 0;
+    peer.fastReply = argc == 4 && std::strcmp(argv[3], "fast-reply") == 0;
+    peer.incoming = peer.fastReply || (argc == 4 && std::strcmp(argv[3], "incoming") == 0);
     peer.server = server;
     peer.acknowledge = argc == 1 || std::strcmp(argv[3], "ack") == 0;
     require(timed || peer.acknowledge, "An untimed silent-peer test cannot finish");
@@ -139,12 +184,13 @@ int main(int argc, char** argv) {
     if(peer.incoming) {
         std::unique_lock<std::mutex> lock(peer.mutex);
         peer.response.deviceHandle = link.deviceHandle;
-        peer.response.header.type = XLINK_PING_REQ;
+        peer.response.header.type = peer.fastReply ? XLINK_RESET_REQ : XLINK_PING_REQ;
         peer.responseReady = true;
         peer.changed.notify_all();
         lock.unlock();
         require(XLink_sem_wait(&link.dispatcherClosedSem) == 0, "Failed waiting for dispatcher shutdown");
         lock.lock();
+        require(!peer.fastReply || peer.readerPaused, "Reader did not pause after queueing the reset");
         require(peer.resets == 1 && peer.closes == 1, "Remote reset must be acknowledged once before closing");
         return 0;
     }

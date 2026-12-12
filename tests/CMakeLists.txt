@@ -107,6 +107,10 @@ target_include_directories(stream_half_close_test PRIVATE ${XLINK_PLATFORM_INCLU
 set_tests_properties(stream_half_close_test PROPERTIES TIMEOUT 10)
 
 if(UNIX AND NOT APPLE AND NOT BUILD_SHARED_LIBS)
+    target_compile_definitions(reset_completion_test PRIVATE XLINK_TEST_DELAY_RESET_READER)
+    target_link_libraries(reset_completion_test -Wl,--wrap=XLink_sem_post -Wl,--wrap=pthread_join)
+    add_test(NAME reset_incoming_fast_reply COMMAND reset_completion_test server timed fast-reply)
+    set_tests_properties(reset_incoming_fast_reply PROPERTIES TIMEOUT 5)
     xlink_add_test(local_discovery_test local_discovery_test.cpp)
     target_include_directories(local_discovery_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include/XLink")
     target_link_libraries(local_discovery_test -Wl,--wrap=access -Wl,--wrap=connect)
