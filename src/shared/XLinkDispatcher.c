@@ -103,6 +103,7 @@ typedef struct {
     XLink_sem_t addEventSem;
     XLink_sem_t notifyDispatcherSem;
     volatile uint32_t resetXLink;
+    eventId_t usbResetId;
     uint32_t semaphores;
     pthread_t xLinkThreadId;
 
@@ -767,6 +768,16 @@ static XLink_sem_t* getSem(pthread_t threadId, xLinkSchedulerState_t *curr)
     return NULL;
 }
 
+// The USB endpoint survives a client reconnect. The sender has stopped, but
+// the reader may still be processing the packet just before the reset reply.
+static bool awaitingUsbReset(xLinkSchedulerState_t* curr, const xLinkEventHeader_t* last) {
+    if (curr->server || curr->deviceHandle.protocol != X_LINK_USB_EP) return false;
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&curr->queueMutex) != 0, false);
+    const eventId_t id = curr->usbResetId;
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&curr->queueMutex) != 0, false);
+    return id != 0 && !(last->type == XLINK_RESET_RESP && last->id == id);
+}
+
 #if (defined(_WIN32) || defined(_WIN64))
 static void* __cdecl eventReader(void* ctx)
 #else
@@ -779,10 +790,11 @@ static void* eventReader(void* ctx)
     xLinkEvent_t event = { 0 };// to fix error C4700 in win
     event.header.id = -1;
     event.deviceHandle = curr->deviceHandle;
+    bool openingUsb = !curr->server && curr->deviceHandle.protocol == X_LINK_USB_EP;
 
     mvLog(MVLOG_INFO,"eventReader thread started");
 
-    while (!curr->resetXLink) {
+    while (!curr->resetXLink || awaitingUsbReset(curr, &event.header)) {
         int sc = glControlFunc->eventReceive(&event);
 
         mvLog(MVLOG_DEBUG,"Reading %s (scheduler %d, fd %p, event id %d, event stream_id %u, event size %u)\n",
@@ -802,9 +814,17 @@ static void* eventReader(void* ctx)
             dispatcherFreeEvents(&curr->lQueue, EVENT_BLOCKED, &retired);
             XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
             releaseRetiredLeases(&retired);
+            if (curr->resetXLink) break;
             continue;
         }
 
+        // An older host may have closed without reading its last reply. A
+        // leading reset response cannot belong to this client's initial ping.
+        if (openingUsb && event.header.type == XLINK_RESET_RESP && !curr->resetXLink) {
+            mvLog(MVLOG_DEBUG, "Discarding previous USB session's reset response (id %d)", event.header.id);
+            continue;
+        }
+        openingUsb = false;
         xLinkEvent_t* queued = DispatcherAddEvent(EVENT_REMOTE, &event);
         if (event.header.type == XLINK_RESET_REQ) {
             // The sender must acknowledge the queued request before stopping. Setting
@@ -1347,6 +1367,10 @@ static XLinkError_t sendEvents(xLinkSchedulerState_t* curr) {
 
             if (res == 0 && event->packet.header.flags.bitField.localServe == 0) {
                 if (!curr->server && toSend->header.type == XLINK_RESET_REQ) {
+                    // Only the timed API has a deadline that closes a silent peer.
+                    if (toSend->deviceHandle.protocol == X_LINK_USB_EP && toSend->timedReset) {
+                        curr->usbResetId = toSend->header.id;
+                    }
                     curr->resetXLink = 1;
                     mvLog(MVLOG_DEBUG,"Send XLINK_RESET_REQ, stopping sendEvents thread.");
                     if(toSend->deviceHandle.protocol == X_LINK_PCIE) {
@@ -1374,7 +1398,7 @@ static XLinkError_t sendEvents(xLinkSchedulerState_t* curr) {
                     dispatcherFreeEvents(&curr->lQueue, EVENT_PENDING, &retired);
                     dispatcherFreeEvents(&curr->lQueue, EVENT_BLOCKED, &retired);
                     XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, X_LINK_ERROR);
-                    if (retained) dispatcherDeviceFdDown(curr);
+                    if (retained || curr->usbResetId) dispatcherDeviceFdDown(curr);
                     mvLog(MVLOG_ERROR, "Event sending failed");
                 }
             } else {

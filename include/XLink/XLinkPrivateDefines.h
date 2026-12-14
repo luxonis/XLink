@@ -176,6 +176,7 @@ typedef struct xLinkEvent_t {
     int data2Size;
     XLinkPayloadLease* payloadLease;
     bool dmaBuf;
+    bool timedReset;
 }xLinkEvent_t;
 
 #define XLINK_INIT_EVENT(event, in_streamId, in_type, in_size, in_data, in_deviceHandle) do { \
