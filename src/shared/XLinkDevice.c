@@ -369,6 +369,7 @@ XLinkError_t XLinkResetRemote(linkId_t id)
     int rc;
     while(((rc = XLink_sem_wait(&link->dispatcherClosedSem)) == -1) && errno == EINTR)
         continue;
+    XLINK_RET_ERR_IF(DispatcherWaitResetComplete(), X_LINK_ERROR);
     if(rc) {
         mvLog(MVLOG_ERROR,"can't wait dispatcherClosedSem\n");
         return X_LINK_ERROR;
@@ -421,7 +422,9 @@ XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
     }
 
     // Wait for dispatcher to be closed
-    if(XLink_sem_wait(&link->dispatcherClosedSem)) {
+    int rc = XLink_sem_wait(&link->dispatcherClosedSem);
+    XLINK_RET_ERR_IF(DispatcherWaitResetComplete(), X_LINK_ERROR);
+    if(rc) {
         mvLog(MVLOG_ERROR,"can't wait dispatcherClosedSem\n");
         return X_LINK_ERROR;
     }
