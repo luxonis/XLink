@@ -34,6 +34,7 @@ XLinkError_t DispatcherStartServer(xLinkDesc_t *deviceHandle);
 XLinkError_t DispatcherStartImpl(xLinkDesc_t *deviceHandle, bool server);
 int DispatcherClean(xLinkDeviceHandle_t *deviceHandle);
 int DispatcherDeviceFdDown(xLinkDeviceHandle_t *deviceHandle);
+int DispatcherWaitResetComplete(void);
 
 xLinkEvent_t* DispatcherAddEvent(xLinkEventOrigin_t origin, xLinkEvent_t *event);
 xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime);

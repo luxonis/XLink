@@ -364,6 +364,13 @@ int DispatcherDeviceFdDown(xLinkDeviceHandle_t *deviceHandle){
     return dispatcherDeviceFdDown(curr);
 }
 
+int DispatcherWaitResetComplete(void) {
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&reset_mutex) != 0, 1);
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&reset_mutex) != 0, 1);
+
+    return 0;
+}
+
 xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime)
 {
     xLinkSchedulerState_t* curr = findCorrespondingScheduler(event->deviceHandle.xLinkFD);
