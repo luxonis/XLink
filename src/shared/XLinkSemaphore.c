@@ -25,7 +25,8 @@ int XLink_sem_inc(XLink_sem_t* sem)
     return 0;
 }
 
-int XLink_sem_dec(XLink_sem_t* sem)
+// consumed: the wait took a post
+int XLink_sem_dec(XLink_sem_t* sem, int consumed)
 {
     XLINK_RET_IF_FAIL(pthread_mutex_lock(&ref_mutex));
     if (sem->refs < 1) {
@@ -36,6 +37,9 @@ int XLink_sem_dec(XLink_sem_t* sem)
     }
 
     sem->refs--;
+    if (consumed) {
+        sem->posts--;
+    }
     int ret = pthread_cond_broadcast(&ref_cond);
     XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
 
@@ -50,6 +54,7 @@ int XLink_sem_init(XLink_sem_t* sem, int pshared, unsigned int value)
     XLINK_RET_IF_FAIL(sem_init(&sem->psem, pshared, value));
     XLINK_RET_IF_FAIL(pthread_mutex_lock(&ref_mutex));
     sem->refs = 0;
+    sem->posts = (int)value;
     XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
 
     return 0;
@@ -85,7 +90,17 @@ int XLink_sem_post(XLink_sem_t* sem)
         return -1;
     }
 
-    return sem_post(&sem->psem);
+    // Count the post first: a wait can take it before sem_post() returns
+    XLINK_RET_IF_FAIL(pthread_mutex_lock(&ref_mutex));
+    sem->posts++;
+    XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
+    int ret = sem_post(&sem->psem);
+    if (ret) {
+        XLINK_RET_IF_FAIL(pthread_mutex_lock(&ref_mutex));
+        sem->posts--;
+        XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
+    }
+    return ret;
 }
 
 int XLink_sem_wait(XLink_sem_t* sem)
@@ -96,7 +111,7 @@ int XLink_sem_wait(XLink_sem_t* sem)
     int ret;
     while(((ret = sem_wait(&sem->psem) == -1) && errno == EINTR))
         continue;
-    XLINK_RET_IF_FAIL(XLink_sem_dec(sem));
+    XLINK_RET_IF_FAIL(XLink_sem_dec(sem, ret == 0));
 
     return ret;
 }
@@ -110,7 +125,7 @@ int XLink_sem_timedwait(XLink_sem_t* sem, const struct timespec* abstime)
     int ret;
     while(((ret = sem_timedwait(&sem->psem, abstime)) == -1) && errno == EINTR)
         continue;
-    XLINK_RET_IF_FAIL(XLink_sem_dec(sem));
+    XLINK_RET_IF_FAIL(XLink_sem_dec(sem, ret == 0));
 
     return ret;
 }
@@ -121,7 +136,7 @@ int XLink_sem_trywait(XLink_sem_t* sem)
 
     XLINK_RET_IF_FAIL(XLink_sem_inc(sem));
     int ret = sem_trywait(&sem->psem);
-    XLINK_RET_IF_FAIL(XLink_sem_dec(sem));
+    XLINK_RET_IF_FAIL(XLink_sem_dec(sem, ret == 0));
 
     return ret;
 }
@@ -144,5 +159,15 @@ int XLink_sem_get_refs(XLink_sem_t* sem, int *sval)
     XLINK_RET_ERR_IF(sem == NULL, -1);
 
     *sval = sem->refs;
+    return 0;
+}
+
+int XLink_sem_get_posts(XLink_sem_t* sem, int *posts)
+{
+    XLINK_RET_ERR_IF(sem == NULL, -1);
+
+    XLINK_RET_IF_FAIL(pthread_mutex_lock(&ref_mutex));
+    *posts = sem->posts;
+    XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
     return 0;
 }

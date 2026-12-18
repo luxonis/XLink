@@ -77,6 +77,11 @@ xlink_add_test(multithreading_search_test multithreading_search_test.cpp)
 # RTT test
 xlink_add_test(rtt_test rtt_test.cpp)
 
+# More client threads than semaphores (TCP on localhost; the script uses 'timeout')
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    xlink_add_client_server_test(semaphore_reuse_test 5 60)
+endif()
+
 # WIP
 # Throughput test
 # xlink_add_test(throughput_test throughput_test.cpp)

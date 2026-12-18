@@ -696,6 +696,24 @@ int pthread_t_compare(pthread_t a, pthread_t b)
 #endif
 }
 
+// Returns 1 when the thread of this semaphore did not get the result of its last event yet:
+// the event is still in the queue, or the dispatcher posted the semaphore and the thread did not
+// take the post yet. Call with queueMutex locked: then the dispatcher cannot be between the two.
+static int isSemInUse(xLinkSchedulerState_t* curr, XLink_sem_t* sem)
+{
+    int posts = 0;
+    if (XLink_sem_get_posts(sem, &posts) || posts > 0) {
+        return 1;
+    }
+    for (int i = 0; i < MAX_EVENTS; i++) {
+        const xLinkEventPriv_t* event = &curr->lQueue.q[i];
+        if (event->isServed != EVENT_SERVED && event->sem == sem) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static XLink_sem_t* createSem(xLinkSchedulerState_t* curr)
 {
     XLINK_RET_ERR_IF(curr == NULL, NULL);
@@ -708,13 +726,22 @@ static XLink_sem_t* createSem(xLinkSchedulerState_t* curr)
     if (curr->semaphores <= MAXIMUM_SEMAPHORES) {
         localSem_t* temp = curr->eventSemaphores;
 
+        // When the table is full, the semaphore of another thread is reused. Do not reuse one that
+        // is in use but has no waiter yet (refs == 0): the wait of the old owner would fail.
+        // When its event was still in the queue, the dispatcher would also post the new owner and
+        // write the result to the stack of the old owner, after its function returned.
+        XLINK_RET_ERR_IF(pthread_mutex_lock(&(curr->queueMutex)) != 0, NULL);
         while (temp < curr->eventSemaphores + MAXIMUM_SEMAPHORES) {
             int refs = 0;
-            XLINK_RET_ERR_IF(XLink_sem_get_refs(&temp->sem, &refs), NULL);
+            if (XLink_sem_get_refs(&temp->sem, &refs)) {
+                break;
+            }
             if (refs < 0 || curr->semaphores == MAXIMUM_SEMAPHORES) {
-                if (curr->semaphores == MAXIMUM_SEMAPHORES && refs == 0) {
-                    XLINK_RET_ERR_IF(XLink_sem_destroy(&temp->sem), NULL);
-                    XLINK_RET_ERR_IF(XLink_sem_get_refs(&temp->sem, &refs), NULL);
+                if (curr->semaphores == MAXIMUM_SEMAPHORES && refs == 0
+                    && !isSemInUse(curr, &temp->sem)) {
+                    if (XLink_sem_destroy(&temp->sem) || XLink_sem_get_refs(&temp->sem, &refs)) {
+                        break;
+                    }
                     curr->semaphores --;
 #if (defined(_WIN32) || defined(_WIN64))
                     memset(&temp->threadId, 0, sizeof(temp->threadId));
@@ -724,11 +751,11 @@ static XLink_sem_t* createSem(xLinkSchedulerState_t* curr)
                 }
 
                 if (refs == -1) {
-                    sem = &temp->sem;
-                    if (XLink_sem_init(sem, 0, 0)){
+                    if (XLink_sem_init(&temp->sem, 0, 0)){
                         mvLog(MVLOG_ERROR, "Error: Can't create semaphore\n");
-                        return NULL;
+                        break;
                     }
+                    sem = &temp->sem;
                     curr->semaphores++;
                     temp->threadId = pthread_self();
                     break;
@@ -736,8 +763,10 @@ static XLink_sem_t* createSem(xLinkSchedulerState_t* curr)
             }
             temp++;
         }
+        XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
         if (!sem) {
-            return NULL; //shouldn't happen
+            // All semaphores are in use: the caller gets an error
+            return NULL;
         }
     }
     else {

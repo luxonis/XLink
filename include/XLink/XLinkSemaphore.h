@@ -38,11 +38,13 @@ extern "C"
 // refs == -1 in case if semaphore was destroyed;
 // refs == 0 in case if semaphore was initialized but has no waiters;
 // refs == N in case if there are N waiters which called sem_wait().
+// posts is the number of posts that no wait consumed yet.
 //
 
 typedef struct {
     sem_t psem;
     int refs;
+    int posts;
 } XLink_sem_t;
 
 //
@@ -68,6 +70,7 @@ int XLink_sem_trywait(XLink_sem_t* sem);
 
 int XLink_sem_set_refs(XLink_sem_t* sem, int refs);
 int XLink_sem_get_refs(XLink_sem_t* sem, int *sval);
+int XLink_sem_get_posts(XLink_sem_t* sem, int *posts);
 
 #ifdef __cplusplus
 }
