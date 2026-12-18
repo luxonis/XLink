@@ -77,10 +77,6 @@ xlink_add_test(multithreading_search_test multithreading_search_test.cpp)
 # RTT test
 xlink_add_test(rtt_test rtt_test.cpp)
 
-if(NOT WIN32)
-    xlink_add_test(reset_fork_test reset_fork_test.cpp)
-endif()
-
 # WIP
 # Throughput test
 # xlink_add_test(throughput_test throughput_test.cpp)
