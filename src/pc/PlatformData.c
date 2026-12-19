@@ -175,6 +175,16 @@ int XLinkPlatformGateRead(const char *name, void *data, int size, int timeout)
     return usbPlatformGateRead(name, data, size, timeout);
 }
 
+int XLinkPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                              XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    if(!XLinkIsProtocolInitialized(X_LINK_USB_EP)) {
+        return X_LINK_PLATFORM_DRIVER_NOT_LOADED+X_LINK_USB_EP;
+    }
+
+    return usbPlatformGateExchange(name, requestId, requestParts, requestPartCount, responseId, responseBuffer, userData, timeout, responseTimeout);
+}
+
 
 
 void* XLinkPlatformAllocateData(uint32_t size, uint32_t alignment)

@@ -67,6 +67,8 @@ static constexpr int USB_EP_INTERFACE_GATE = 2;
 static constexpr int USB_EP_INTERFACE_DEVICE = 3;
 static constexpr int USB_EP_ENDPOINT_GATE_IN = 0x83;
 static constexpr int USB_EP_ENDPOINT_GATE_OUT = 0x03;
+static constexpr uint32_t USB_GATE_READ_CHUNK_SIZE = 1024 * 1024;
+static constexpr uint32_t USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE = 1024;
 static constexpr int USB_EP_ENDPOINT_DEVICE_IN = 0x84;
 static constexpr int USB_EP_ENDPOINT_DEVICE_OUT = 0x04;
 
@@ -687,6 +689,11 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
         libusb_close(handle);
         return (libusb_error) libusb_rc;
     }
+    if (transferred != sizeof(usbGateResponse) || usbGateResponse.RequestNum != 0 || usbGateResponse.RequestSize < sizeof(GateResponse)
+        || usbGateResponse.RequestSize > USB_GATE_DISCOVERY_RESPONSE_MAX_SIZE) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
+    }
 
     std::vector<uint8_t> respBuffer;
     respBuffer.resize(usbGateResponse.RequestSize);
@@ -694,6 +701,10 @@ static libusb_error getLibusbDeviceGateResponse(const libusb_device_descriptor* 
     if (libusb_rc != 0) {
         libusb_close(handle);
         return (libusb_error) libusb_rc;
+    }
+    if (transferred != (int)usbGateResponse.RequestSize) {
+        libusb_close(handle);
+        return LIBUSB_ERROR_OTHER;
     }
 
 
@@ -1033,16 +1044,89 @@ xLinkPlatformErrorCode_t usbLinkBootBootloader(const char *path) {
     return X_LINK_PLATFORM_SUCCESS;
 }
 
+static int usbLinkReleaseInterface(XLinkProtocol_t protocol, libusb_device_handle *f)
+{
+    if (protocol == X_LINK_USB_EP){
+        return libusb_release_interface(f, USB_EP_INTERFACE_DEVICE);
+    } else {
+        return libusb_release_interface(f, USB_VSC_INTERFACE);
+    }
+}
+
 void usbLinkClose(XLinkProtocol_t protocol, libusb_device_handle *f)
 {
-
-    if (protocol == X_LINK_USB_EP){
-        libusb_release_interface(f, USB_EP_INTERFACE_DEVICE);
-    } else {
-        libusb_release_interface(f, USB_VSC_INTERFACE);
-    }
-
+    usbLinkReleaseInterface(protocol, f);
     libusb_close(f);
+}
+
+#ifdef _WIN32
+struct UsbHandleUse {
+    int transfers = 0;
+    bool closePending = false;
+};
+static std::mutex usbHandleUsesMutex;
+static std::unordered_map<libusb_device_handle*, UsbHandleUse> usbHandleUses;
+#endif
+
+static libusb_device_handle* usbHandleAcquire(void* fdKey)
+{
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(usbHandleUsesMutex);
+#endif
+    void* fd = NULL;
+    if(getPlatformDeviceFdFromKey(fdKey, &fd)){
+        return NULL;
+    }
+    libusb_device_handle* handle = (libusb_device_handle*) fd;
+#ifdef _WIN32
+    usbHandleUses[handle].transfers++;
+#endif
+    return handle;
+}
+
+static void usbHandleRelease(libusb_device_handle* handle)
+{
+#ifdef _WIN32
+    bool closeNow = false;
+    {
+        std::lock_guard<std::mutex> lock(usbHandleUsesMutex);
+        auto it = usbHandleUses.find(handle);
+        if(it != usbHandleUses.end() && --it->second.transfers == 0) {
+            closeNow = it->second.closePending;
+            usbHandleUses.erase(it);
+        }
+    }
+    if(closeNow) {
+        std::lock_guard<std::mutex> l(mutex);
+        libusb_close(handle);
+    }
+#else
+    (void)handle;
+#endif
+}
+
+static void usbHandleClose(XLinkProtocol_t protocol, libusb_device_handle* usbHandle)
+{
+#ifdef _WIN32
+    const int releaseRc = usbLinkReleaseInterface(protocol, usbHandle);
+    if(releaseRc) {
+        mvLog(MVLOG_ERROR, "Cannot release USB interface: %s", xlink_libusb_strerror(releaseRc));
+    }
+    bool closeNow = false;
+    {
+        std::lock_guard<std::mutex> lock(usbHandleUsesMutex);
+        auto use = usbHandleUses.find(usbHandle);
+        closeNow = use == usbHandleUses.end();
+        if(!closeNow) {
+            use->second.closePending = true;
+        }
+    }
+    if(closeNow) {
+        libusb_close(usbHandle);
+    }
+#else
+    usbLinkClose(protocol, usbHandle);
+#endif
 }
 
 extern int usbFdWrite;
@@ -1219,6 +1303,9 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
     }
 #endif
 
+#ifdef _WIN32
+    std::unique_lock<std::mutex> usesLock(usbHandleUsesMutex);
+#endif
     void* tmpUsbHandle = NULL;
     if(getPlatformDeviceFdFromKey(fdKey, &tmpUsbHandle)){
         mvLog(MVLOG_FATAL, "Cannot find USB Handle by key: %" PRIxPTR, (uintptr_t) fdKey);
@@ -1229,6 +1316,9 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
         mvLog(MVLOG_FATAL, "Cannot destroy USB Handle key: %" PRIxPTR, (uintptr_t) fdKey);
         return -1;
     }
+#ifdef _WIN32
+    usesLock.unlock();
+#endif
     bool lent = false;
     {
         std::lock_guard<std::mutex> lock(lentMutex);
@@ -1239,7 +1329,7 @@ int usbPlatformClose(XLinkProtocol_t protocol, void *fdKey)
             lent = true;
         }
     }
-    if(!lent) usbLinkClose(protocol, (libusb_device_handle *) tmpUsbHandle);
+    if(!lent) usbHandleClose(protocol, (libusb_device_handle *) tmpUsbHandle);
 
 #endif  /*USE_USB_VSC*/
     return -1;
@@ -1404,18 +1494,18 @@ int usbPlatformRead(XLinkProtocol_t protocol, void* fdKey, void* data, int size)
         rc = -1;
 #endif
     } else {
-        void* tmpUsbHandle = NULL;
-        if(getPlatformDeviceFdFromKey(fdKey, &tmpUsbHandle)){
+        libusb_device_handle* usbHandle = usbHandleAcquire(fdKey);
+        if(usbHandle == NULL){
             mvLog(MVLOG_FATAL, "Cannot find file descriptor by key: %" PRIxPTR, (uintptr_t) fdKey);
             return -1;
         }
-        libusb_device_handle* usbHandle = (libusb_device_handle*) tmpUsbHandle;
 
         if(protocol == X_LINK_USB_EP) {
             rc = usb_read(usbHandle, data, size, USB_EP_ENDPOINT_DEVICE_IN);
         } else {
             rc = usb_read(usbHandle, data, size, USB_VSC_ENDPOINT_IN);
         }
+        usbHandleRelease(usbHandle);
     }
 #endif  /*USE_USB_VSC*/
     return rc;
@@ -1472,18 +1562,18 @@ int usbPlatformWrite(XLinkProtocol_t protocol, void *fdKey, void *data, int size
         rc = -1;
 #endif
     } else {
-        void* tmpUsbHandle = NULL;
-        if(getPlatformDeviceFdFromKey(fdKey, &tmpUsbHandle)){
+        libusb_device_handle* usbHandle = usbHandleAcquire(fdKey);
+        if(usbHandle == NULL){
             mvLog(MVLOG_FATAL, "Cannot find file descriptor by key: %" PRIxPTR, (uintptr_t) fdKey);
             return -1;
         }
-        libusb_device_handle* usbHandle = (libusb_device_handle*) tmpUsbHandle;
 
         if(protocol == X_LINK_USB_EP){
             rc = usb_write(usbHandle, data, size, USB_EP_ENDPOINT_DEVICE_OUT);
         } else {
             rc = usb_write(usbHandle, data, size, USB_VSC_ENDPOINT_OUT);
         }
+        usbHandleRelease(usbHandle);
     }
 #endif  /*USE_USB_VSC*/
     return rc;
@@ -1584,6 +1674,91 @@ int usbPlatformGateWrite(const char *name, void *data, int size, int timeout)
 
     rc = libusb_bulk_transfer(gate_dev_handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)data, size, &rc, timeout);
     
+    libusb_close(gate_dev_handle);
+
+    return rc;
+}
+
+static int gateExchange(libusb_device_handle *handle, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                        XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    uint64_t requestSize = 0;
+    for (int i = 0; i < requestPartCount; i++) {
+        requestSize += requestParts[i].size;
+    }
+    if (requestSize > UINT32_MAX) {
+        return LIBUSB_ERROR_INVALID_PARAM;
+    }
+
+    USBGateRequest header = {requestId, (uint32_t)requestSize};
+    int transferred = 0;
+    int rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)&header, sizeof(header), &transferred, timeout);
+    for (int i = 0; rc == LIBUSB_SUCCESS && i < requestPartCount; i++) {
+        if (requestParts[i].size > 0) {
+            rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_OUT, (unsigned char*)requestParts[i].data, (int)requestParts[i].size, &transferred, timeout);
+        }
+    }
+    if (rc == LIBUSB_SUCCESS) {
+        rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_IN, (unsigned char*)&header, sizeof(header), &transferred, responseTimeout);
+    }
+    if (rc != LIBUSB_SUCCESS) {
+        return rc;
+    }
+    if (transferred != sizeof(header)) {
+        return LIBUSB_ERROR_IO;
+    }
+    *responseId = header.RequestNum;
+    if (header.RequestSize == 0) {
+        return LIBUSB_SUCCESS;
+    }
+
+    unsigned char *body = responseBuffer ? (unsigned char*)responseBuffer(userData, header.RequestSize) : NULL;
+    unsigned char discarded[64 * 1024];
+    const uint32_t chunkLimit = body ? USB_GATE_READ_CHUNK_SIZE : (uint32_t)sizeof(discarded);
+    uint32_t offset = 0;
+    while (offset < header.RequestSize) {
+        int chunk = (int)(std::min)(header.RequestSize - offset, chunkLimit);
+        unsigned char *destination = body ? body + offset : discarded;
+        rc = libusb_bulk_transfer(handle, USB_EP_ENDPOINT_GATE_IN, destination, chunk, &transferred, timeout);
+        if (rc != LIBUSB_SUCCESS) {
+            return rc;
+        }
+        if (transferred <= 0) {
+            return LIBUSB_ERROR_IO;
+        }
+        offset += (uint32_t)transferred;
+    }
+    return body ? LIBUSB_SUCCESS : LIBUSB_ERROR_NO_MEM;
+}
+
+int usbPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                            XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    std::lock_guard<std::mutex> l(mutex);
+
+    if (context == nullptr || responseId == nullptr || (requestParts == nullptr && requestPartCount > 0)) return -1;
+
+    libusb_device *gate_dev = NULL;
+    auto refRc = refLibusbDeviceByNameWithInterface(name, USB_EP_INTERFACE_GATE, &gate_dev);
+    if (refRc != X_LINK_PLATFORM_SUCCESS || gate_dev == NULL) {
+        return LIBUSB_ERROR_NO_DEVICE;
+    }
+
+    libusb_device_handle *gate_dev_handle = NULL;
+    int rc = libusb_open(gate_dev, &gate_dev_handle);
+    libusb_unref_device(gate_dev);
+    if (rc != LIBUSB_SUCCESS) {
+        return rc;
+    }
+
+    rc = libusb_set_auto_detach_kernel_driver(gate_dev_handle, 1);
+    if (rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_NOT_SUPPORTED) {
+        rc = libusb_claim_interface(gate_dev_handle, USB_EP_INTERFACE_GATE);
+    }
+    if (rc == LIBUSB_SUCCESS) {
+        rc = gateExchange(gate_dev_handle, requestId, requestParts, requestPartCount, responseId, responseBuffer, userData, timeout, responseTimeout);
+    }
+
     libusb_close(gate_dev_handle);
 
     return rc;
@@ -1754,6 +1929,6 @@ void XLinkReleaseUsbDeviceHandle(void* handle) {
     }
     if(last.closeDeferred) {
         std::lock_guard<std::mutex> l(mutex);  // as in usbPlatformClose
-        usbLinkClose(last.protocol, h);
+        usbHandleClose(last.protocol, h);
     }
 }

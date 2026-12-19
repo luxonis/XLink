@@ -57,6 +57,8 @@ int usbPlatformWrite(XLinkProtocol_t protocol, void *fd, void *data, int size);
 
 int usbPlatformGateRead(const char *name, void *data, int size, int timeout);
 int usbPlatformGateWrite(const char *name, void *data, int size, int timeout);
+int usbPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                            XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout);
 
 #else
 
@@ -74,6 +76,8 @@ static inline int usbPlatformWrite(XLinkProtocol_t protocol, void *fd, void *dat
 
 static inline int usbPlatformGateRead(const char *name, void *data, int size, int timeout) { return -1; }
 static inline int usbPlatformGateWrite(const char *name, void *data, int size, int timeout) { return -1; }
+static inline int usbPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                                          XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout) { return -1; }
 
 static inline xLinkPlatformErrorCode_t getUSBDevices(const deviceDesc_t in_deviceRequirements,
                                                      deviceDesc_t* out_foundDevices, int sizeFoundDevices,

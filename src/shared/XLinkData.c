@@ -137,6 +137,17 @@ XLinkError_t XLinkGateRead(const char *name, void *data, int size, int timeout)
     }
 }
 
+XLinkError_t XLinkGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
+                               XLinkGateResponseBuffer_t responseBuffer, void *userData, int timeout, int responseTimeout)
+{
+    int rc = XLinkPlatformGateExchange(name, requestId, requestParts, requestPartCount, responseId, responseBuffer, userData, timeout, responseTimeout);
+    if(rc < 0) {
+        return X_LINK_ERROR;
+    } else {
+        return X_LINK_SUCCESS;
+    }
+}
+
 XLinkError_t XLinkWriteData_(streamId_t streamId, const uint8_t* buffer,
                             int size, XLinkTimespec* outTSend)
 {
