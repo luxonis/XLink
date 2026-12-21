@@ -852,6 +852,33 @@ const char* xlink_libusb_strerror(int x) {
 }
 
 
+// A host that exits during a session leaves the replies its device session already queued in the Device IN endpoint,
+// and the device keeps them after it ends that session. The next session would read them as its own replies: its first
+// read fails or misparses, and the endpoint can keep failing every transfer until the interface is reset.
+// The device sends nothing before the host's first request, so everything readable now is stale.
+static void usb_discard_stale_input(libusb_device_handle* handle, const UsbInterface& interface)
+{
+    constexpr int READ_SIZE = 64 * 1024;  // whole packets at every USB speed, so a stale packet cannot overflow it
+    constexpr int READ_TIMEOUT_MS = 20;
+    constexpr size_t DISCARD_LIMIT = 64 * 1024 * 1024;
+    std::vector<unsigned char> buffer(READ_SIZE);
+    size_t discarded = 0;
+    int rc = LIBUSB_SUCCESS;
+    while(discarded < DISCARD_LIMIT) {
+        int transferred = 0;
+        rc = libusb_bulk_transfer(handle, interface.input, buffer.data(), READ_SIZE, &transferred, READ_TIMEOUT_MS);
+        discarded += transferred;
+        if((rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_TIMEOUT) && transferred > 0) continue;
+        break;
+    }
+    if(discarded) mvLog(MVLOG_WARN, "Discarded %zu bytes of stale USB data from a previous session", discarded);
+    if(rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_TIMEOUT) {
+        // An earlier client left the endpoint halted or out of sequence. SET_INTERFACE resets both ends of it.
+        const int reset = libusb_set_interface_alt_setting(handle, interface.number, 0);
+        mvLog(MVLOG_WARN, "Stale USB data read failed (%s), interface reset: %s", xlink_libusb_strerror(rc), xlink_libusb_strerror(reset));
+    }
+}
+
 static libusb_error usb_open_device(XLinkProtocol_t protocol, libusb_device *dev, uint8_t* endpoint, libusb_device_handle*& handle)
 {
     struct libusb_config_descriptor *cdesc;
@@ -918,6 +945,7 @@ static libusb_error usb_open_device(XLinkProtocol_t protocol, libusb_device *dev
             libusb_close(h);
             return (libusb_error) res;
         }
+        usb_discard_stale_input(h, interface);
         {
             std::lock_guard<std::mutex> lock(interfaceMutex);
             deviceInterfaces[h] = interface;

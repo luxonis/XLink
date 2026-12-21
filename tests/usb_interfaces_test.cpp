@@ -39,6 +39,8 @@ std::vector<std::vector<unsigned char>> syncRequests;
 unsigned syncReadCount = 0, userWrites = 0;
 bool syncPending = false;
 std::vector<unsigned char> syncHeader;
+std::deque<int> staleReads;  // sizes of the replies that an earlier session left in the Device IN endpoint
+int staleError = 0, deviceResets = 0;
 
 void require(bool condition, const char* message) {
     if(!condition) throw std::runtime_error(message);
@@ -51,6 +53,8 @@ void checkReleased() {
 void layout(bool legacy = false, SyncReply sync = SyncReply::None) {
     checkReleased();
     resets = resetError = transferError = claimError = 0;
+    staleReads.clear();
+    staleError = deviceResets = 0;
     config = {};
     config.bNumInterfaces = 3;
     config.interface = interfaces;
@@ -104,6 +108,21 @@ void transfers() {
     require(resets == 0, "Successful legacy chunks reset Gate endpoints");
     usbPlatformClose(X_LINK_USB_EP, key);
     require(released == descriptors[2].bInterfaceNumber, "Device close released the wrong interface");
+    checkReleased();
+}
+
+// Connect to a Device whose IN endpoint holds the replies of an earlier session
+void staleInput(std::deque<int> replies, int error) {
+    layout();
+    staleReads = replies;
+    staleError = error;
+    void* key = nullptr;
+    unsigned char data[16]{};
+    require(usbPlatformConnect(X_LINK_USB_EP, "1.10", "1.10", &key) == 0, "Device connect failed on stale input");
+    require(staleReads.empty(), "Connect left stale input for the new session");
+    require(deviceResets == (error ? 1 : 0), "Wrong recovery of the Device endpoint");
+    require(usbPlatformRead(X_LINK_USB_EP, key, data, sizeof(data)) == 0 && data[0] == 0x5a, "The new session lost its first reply");
+    usbPlatformClose(X_LINK_USB_EP, key);
     checkReleased();
 }
 
@@ -184,6 +203,11 @@ int __wrap_libusb_release_interface(libusb_device_handle* handle, int number) {
     return 0;
 }
 int __wrap_libusb_set_interface_alt_setting(libusb_device_handle* handle, int number, int alt) {
+    if(number == descriptors[2].bInterfaceNumber) {
+        require(owners.at(number) == handle && alt == 0, "Reset did not own the Device interface");
+        ++deviceResets;
+        return 0;
+    }
     require(owners.at(number) == handle && number == descriptors[1].bInterfaceNumber && alt == 0, "Reset did not own the Gate interface");
     ++resets;
     return resetError;
@@ -194,6 +218,13 @@ int __wrap_libusb_bulk_transfer(libusb_device_handle*, unsigned char endpoint, u
         return LIBUSB_ERROR_NO_MEM;
     }
     transferredEndpoint = endpoint;
+    if(endpoint == endpoints[2][0].bEndpointAddress && length == 64 * 1024) {
+        *actual = 0;
+        if(staleReads.empty()) return staleError ? staleError : LIBUSB_ERROR_TIMEOUT;
+        *actual = staleReads.front();
+        staleReads.pop_front();
+        return 0;
+    }
     if(syncReply != SyncReply::None && !(endpoint & LIBUSB_ENDPOINT_IN)) {
         if(length >= 8 && data[0] == 13 && data[4] == 16) {
             require(descriptors[1].bInterfaceProtocol == 1 && length == 8, "SYNC header must be a separate eight-byte transfer");
@@ -309,6 +340,11 @@ int main(int argc, char** argv) {
         layout(true);
         for(auto& descriptor : descriptors) descriptor.iInterface = 0;
         transfers();
+
+        staleInput({}, 0);
+        staleInput({16, 64 * 1024, 100}, 0);
+        staleInput({16}, LIBUSB_ERROR_PIPE);
+        staleInput({}, LIBUSB_ERROR_IO);
 
         unsigned char data[16]{};
         layout(true);
