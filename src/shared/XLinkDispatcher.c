@@ -821,6 +821,13 @@ static void* eventReader(void* ctx)
             dispatcherFreeEvents(&curr->lQueue, EVENT_PENDING);
             dispatcherFreeEvents(&curr->lQueue, EVENT_BLOCKED);
             XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
+            if (curr->dispatcherDeviceFdDown) {
+                // The device fd is closed, so each next read fails at once (and logs). Without this stop the
+                // loop spins until resetXLink is set, which never happens when the dispatcher thread already
+                // stopped: that thread then waits for this one and the link reset never ends.
+                mvLog(MVLOG_DEBUG, "Device fd is closed, stopping eventReader thread.");
+                break;
+            }
             continue;
         }
 
