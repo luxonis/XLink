@@ -797,13 +797,47 @@ struct XLinkGateTransaction {
         if(size < 0 || timeout < 0 || (size != 0 && data == nullptr)) return LIBUSB_ERROR_INVALID_PARAM;
         if(error != LIBUSB_SUCCESS) return error;
         attempted = true;
-        int transferred = 0;
-        error = libusb_bulk_transfer(handle, read ? interface.input : interface.output,
-                                     static_cast<unsigned char*>(data), size, &transferred, timeout);
-        if(error == LIBUSB_SUCCESS && transferred != size) error = LIBUSB_ERROR_IO;
+        // Linux usbfs charges each transfer in flight to one memory budget that all host processes share (16 MiB by
+        // default), and refuses a transfer that does not fit. A firmware package sent as a single transfer can be
+        // refused while another process streams from its device. Move the data in 1 MiB pieces instead: a whole
+        // number of packets at every USB speed, so the device still sees one transfer. Wait for a refused piece
+        // until other transfers free their memory.
+        using namespace std::chrono;
+        constexpr int CHUNK = DEFAULT_CHUNKSZ;
+        constexpr auto NO_MEM_RETRY = milliseconds(10);
+        constexpr auto NO_MEM_TIMEOUT = seconds(5);
+        const auto start = steady_clock::now();
+        const auto deadline = start + milliseconds(timeout);
+        auto* bytes = static_cast<unsigned char*>(data);
+        int done = 0;
+        bool refused = false;
+        do {
+            int wait = 0;  // libusb: no timeout
+            if(timeout != 0) {
+                wait = static_cast<int>(duration_cast<milliseconds>(deadline - steady_clock::now()).count());
+                if(wait <= 0) {
+                    error = LIBUSB_ERROR_TIMEOUT;
+                    break;
+                }
+            }
+            const int request = (std::min)(size - done, CHUNK);
+            int transferred = 0;
+            error = libusb_bulk_transfer(handle, read ? interface.input : interface.output, bytes + done, request, &transferred, wait);
+            done += transferred;
+            if(error == LIBUSB_ERROR_NO_MEM && transferred == 0) {
+                const auto now = steady_clock::now();
+                if(now + NO_MEM_RETRY < start + NO_MEM_TIMEOUT && (timeout == 0 || now + NO_MEM_RETRY < deadline)) {
+                    if(!refused) mvLog(MVLOG_WARN, "Gate USB %s of %d bytes refused (%s), retrying", read ? "read" : "write", request, libusb_error_name(error));
+                    refused = true;
+                    error = LIBUSB_SUCCESS;
+                    std::this_thread::sleep_for(NO_MEM_RETRY);
+                    continue;
+                }
+            }
+            if(error == LIBUSB_SUCCESS && transferred != request) error = LIBUSB_ERROR_IO;
+        } while(error == LIBUSB_SUCCESS && done < size);
         if(error != LIBUSB_SUCCESS) {
-            mvLog(MVLOG_ERROR, "Gate USB %s failed: %s (%d of %d bytes)",
-                  read ? "read" : "write", libusb_error_name(error), transferred, size);
+            mvLog(MVLOG_ERROR, "Gate USB %s failed: %s (%d of %d bytes)", read ? "read" : "write", libusb_error_name(error), done, size);
         }
         return error;
     }

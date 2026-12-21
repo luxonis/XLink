@@ -43,6 +43,10 @@ bool syncPending = false;
 std::vector<unsigned char> syncHeader;
 std::deque<int> staleReads;  // sizes of the replies that an earlier session left in the Device IN endpoint
 int staleError = 0, deviceResets = 0;
+int refusedTransfers = 0;  // transfers to refuse for the lack of usbfs memory, -1: every one
+bool recordTransfers = false;
+std::vector<int> transferSizes;
+std::vector<unsigned char> transferredData;
 
 void require(bool condition, const char* message) {
     if(!condition) throw std::runtime_error(message);
@@ -56,7 +60,10 @@ void layout(bool legacy = false, SyncReply sync = SyncReply::None) {
     checkReleased();
     resets = resetError = transferError = claimError = claimErrors = claimAttempts = 0;
     staleReads.clear();
-    staleError = deviceResets = 0;
+    staleError = deviceResets = refusedTransfers = 0;
+    recordTransfers = false;
+    transferSizes.clear();
+    transferredData.clear();
     config = {};
     config.bNumInterfaces = 3;
     config.interface = interfaces;
@@ -125,6 +132,33 @@ void staleInput(std::deque<int> replies, int error) {
     require(deviceResets == (error ? 1 : 0), "Wrong recovery of the Device endpoint");
     require(usbPlatformRead(X_LINK_USB_EP, key, data, sizeof(data)) == 0 && data[0] == 0x5a, "The new session lost its first reply");
     usbPlatformClose(X_LINK_USB_EP, key);
+    checkReleased();
+}
+
+// A firmware package is larger than one transfer can be when other processes use the usbfs memory
+void largeGateTransfer() {
+    constexpr int MIB = 1024 * 1024;
+    std::vector<unsigned char> package(2 * MIB + 12345);
+    for(size_t i = 0; i < package.size(); ++i) package[i] = static_cast<unsigned char>(i * 7 + i / 4096);
+    XLinkGateTransaction* transaction = nullptr;
+    for(int refused : {0, 3}) {
+        layout();
+        require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open a large exchange");
+        recordTransfers = true;
+        refusedTransfers = refused;
+        require(usbPlatformGateTransactionWrite(transaction, package.data(), static_cast<int>(package.size()), 1000) == 0, "Large write failed");
+        require(transferSizes == std::vector<int>{MIB, MIB, 12345}, "Large write did not use 1 MiB pieces");
+        require(transferredData == package, "Large write changed the data");
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0 && resets == 0, "Large exchange did not close");
+    }
+    layout();
+    require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open a refused exchange");
+    refusedTransfers = -1;
+    const auto since = std::chrono::steady_clock::now();
+    require(usbPlatformGateTransactionWrite(transaction, package.data(), static_cast<int>(package.size()), 100) == LIBUSB_ERROR_NO_MEM, "Refused write changed its error");
+    require(std::chrono::steady_clock::now() - since < std::chrono::seconds(1), "Refused write ignored its timeout");
+    refusedTransfers = 0;
+    usbPlatformGateEnd(transaction, XLINK_GATE_ABORTED);
     checkReleased();
 }
 
@@ -220,6 +254,11 @@ int __wrap_libusb_bulk_transfer(libusb_device_handle*, unsigned char endpoint, u
         *actual = 0;
         return LIBUSB_ERROR_NO_MEM;
     }
+    if(refusedTransfers != 0) {
+        if(refusedTransfers > 0) --refusedTransfers;
+        *actual = 0;
+        return LIBUSB_ERROR_NO_MEM;
+    }
     transferredEndpoint = endpoint;
     if(endpoint == endpoints[2][0].bEndpointAddress && length == 64 * 1024) {
         *actual = 0;
@@ -227,6 +266,10 @@ int __wrap_libusb_bulk_transfer(libusb_device_handle*, unsigned char endpoint, u
         *actual = staleReads.front();
         staleReads.pop_front();
         return 0;
+    }
+    if(recordTransfers) {
+        transferSizes.push_back(length);
+        if(!(endpoint & LIBUSB_ENDPOINT_IN)) transferredData.insert(transferredData.end(), data, data + length);
     }
     if(syncReply != SyncReply::None && !(endpoint & LIBUSB_ENDPOINT_IN)) {
         if(length >= 8 && data[0] == 13 && data[4] == 16) {
@@ -348,6 +391,7 @@ int main(int argc, char** argv) {
         staleInput({16, 64 * 1024, 100}, 0);
         staleInput({16}, LIBUSB_ERROR_PIPE);
         staleInput({}, LIBUSB_ERROR_IO);
+        largeGateTransfer();
 
         unsigned char data[16]{};
         layout(true);
