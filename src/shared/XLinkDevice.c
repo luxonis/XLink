@@ -286,6 +286,64 @@ XLinkError_t XLinkSearchForDevices(const deviceDesc_t in_deviceRequirements,
     return parsePlatformError(rc);
 }
 
+// The device answers the connection PING once its firmware runs XLink. A device session that went away (another
+// client replaced it) or a firmware that never gets there (stuck before XLink starts) never answers, and a send to it
+// can block in the platform write. Over USB the wait includes the start of the firmware, for which Gate allows up to 18 s.
+#ifndef XLINK_CONNECT_PING_TIMEOUT_MS
+#define XLINK_CONNECT_PING_TIMEOUT_MS 20000
+#endif
+#define XLINK_CONNECT_CLOSE_TIMEOUT_MS 5000
+
+static struct timespec deadlineAfterMs(int timeoutMs)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeoutMs / 1000;
+    deadline.tv_nsec += (long)(timeoutMs % 1000) * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000;
+    }
+    return deadline;
+}
+
+// Ping the device and wait for its answer, at most XLINK_CONNECT_PING_TIMEOUT_MS.
+// On failure, closes the link and waits for its dispatcher to stop.
+static XLinkError_t connectPing(xLinkDesc_t* link)
+{
+    // Local copy: the dispatcher writes the result to "event"
+    xLinkDeviceHandle_t deviceHandle = link->deviceHandle;
+    xLinkEvent_t event = {0};
+    event.header.type = XLINK_PING_REQ;
+    event.deviceHandle = deviceHandle;
+
+    XLinkError_t rc = X_LINK_SUCCESS;
+    if (DispatcherAddEvent(EVENT_LOCAL, &event) == NULL) {
+        rc = X_LINK_ERROR;
+    } else if (DispatcherWaitEventCompleteTimeout(&deviceHandle, deadlineAfterMs(XLINK_CONNECT_PING_TIMEOUT_MS))
+               && DispatcherCancelEvent(&deviceHandle, &event)) {
+        rc = X_LINK_TIMEOUT;
+    } else if (event.header.flags.bitField.ack != 1) {
+        // The PING could not be sent: the dispatcher dropped it and reset the link
+        rc = X_LINK_COMMUNICATION_FAIL;
+    }
+    if (rc == X_LINK_SUCCESS) {
+        return X_LINK_SUCCESS;
+    }
+
+    mvLog(MVLOG_ERROR, "Device did not answer the connection PING (%s), closing the link", XLinkErrorToStr(rc));
+    // Closing the device link fails a send that still waits in the platform write; the dispatcher then stops
+    DispatcherDeviceFdDown(&deviceHandle);
+    struct timespec closeDeadline = deadlineAfterMs(XLINK_CONNECT_CLOSE_TIMEOUT_MS);
+    int closed;
+    while (((closed = XLink_sem_timedwait(&link->dispatcherClosedSem, &closeDeadline)) == -1) && errno == EINTR)
+        continue;
+    if (closed) {
+        mvLog(MVLOG_ERROR, "Dispatcher did not stop %d ms after closing the link", XLINK_CONNECT_CLOSE_TIMEOUT_MS);
+    }
+    return rc;
+}
+
 //Called only from app - per device
 XLinkError_t XLinkConnect(XLinkHandler_t* handler)
 {
@@ -319,15 +377,9 @@ XLinkError_t XLinkConnect(XLinkHandler_t* handler)
     XLINK_RET_ERR_IF(
         DispatcherStart(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
 
-    xLinkEvent_t event = {0};
-
-    event.header.type = XLINK_PING_REQ;
-    event.deviceHandle = link->deviceHandle;
-    DispatcherAddEvent(EVENT_LOCAL, &event);
-
-    if (DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT)) {
-        DispatcherClean(&link->deviceHandle);
-        return X_LINK_TIMEOUT;
+    XLinkError_t pingRc = connectPing(link);
+    if (pingRc != X_LINK_SUCCESS) {
+        return pingRc;
     }
 
     link->peerState = XLINK_UP;
