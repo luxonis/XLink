@@ -718,61 +718,63 @@ static int isSemInUse(xLinkSchedulerState_t* curr, XLink_sem_t* sem)
     return 0;
 }
 
+static int destroySem(xLinkSchedulerState_t* curr, localSem_t* slot)
+{
+    if (XLink_sem_destroy(&slot->sem)) {
+        return -1;
+    }
+    curr->semaphores--;
+#if (defined(_WIN32) || defined(_WIN64))
+    memset(&slot->threadId, 0, sizeof(slot->threadId));
+#else
+    slot->threadId = 0;
+#endif
+    return 0;
+}
+
+static localSem_t* findFreeSemSlot(xLinkSchedulerState_t* curr)
+{
+    const int allCreated = curr->semaphores == MAXIMUM_SEMAPHORES;
+    for (localSem_t* slot = curr->eventSemaphores; slot < curr->eventSemaphores + MAXIMUM_SEMAPHORES; slot++) {
+        int refs = 0;
+        if (XLink_sem_get_refs(&slot->sem, &refs)) {
+            return NULL;
+        }
+        if (refs == -1) {
+            return slot;
+        }
+        if (allCreated && refs == 0 && !isSemInUse(curr, &slot->sem)) {
+            return destroySem(curr, slot) ? NULL : slot;
+        }
+    }
+    return NULL;
+}
+
 static XLink_sem_t* createSem(xLinkSchedulerState_t* curr)
 {
     XLINK_RET_ERR_IF(curr == NULL, NULL);
 
-    XLink_sem_t* sem = getSem(pthread_self(), curr);
-    if (sem) {// it already exists, error
+    if (getSem(pthread_self(), curr)) {// it already exists, error
         return NULL;
     }
-
-    if (curr->semaphores <= MAXIMUM_SEMAPHORES) {
-        localSem_t* temp = curr->eventSemaphores;
-
-        XLINK_RET_ERR_IF(pthread_mutex_lock(&(curr->queueMutex)) != 0, NULL);
-        while (temp < curr->eventSemaphores + MAXIMUM_SEMAPHORES) {
-            int refs = 0;
-            if (XLink_sem_get_refs(&temp->sem, &refs)) {
-                break;
-            }
-            if (refs < 0 || curr->semaphores == MAXIMUM_SEMAPHORES) {
-                if (curr->semaphores == MAXIMUM_SEMAPHORES && refs == 0
-                    && !isSemInUse(curr, &temp->sem)) {
-                    if (XLink_sem_destroy(&temp->sem) || XLink_sem_get_refs(&temp->sem, &refs)) {
-                        break;
-                    }
-                    curr->semaphores --;
-#if (defined(_WIN32) || defined(_WIN64))
-                    memset(&temp->threadId, 0, sizeof(temp->threadId));
-#else
-                    temp->threadId = 0;
-#endif
-                }
-
-                if (refs == -1) {
-                    if (XLink_sem_init(&temp->sem, 0, 0)){
-                        mvLog(MVLOG_ERROR, "Error: Can't create semaphore\n");
-                        break;
-                    }
-                    sem = &temp->sem;
-                    curr->semaphores++;
-                    temp->threadId = pthread_self();
-                    break;
-                }
-            }
-            temp++;
-        }
-        XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
-        if (!sem) {
-            return NULL;
-        }
-    }
-    else {
+    if (curr->semaphores > MAXIMUM_SEMAPHORES) {
         mvLog(MVLOG_ERROR, "Error: cached semaphores %d exceeds the MAXIMUM_SEMAPHORES %d", curr->semaphores, MAXIMUM_SEMAPHORES);
         return NULL;
     }
 
+    XLink_sem_t* sem = NULL;
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&(curr->queueMutex)) != 0, NULL);
+    localSem_t* slot = findFreeSemSlot(curr);
+    if (slot != NULL) {
+        if (XLink_sem_init(&slot->sem, 0, 0)) {
+            mvLog(MVLOG_ERROR, "Error: Can't create semaphore\n");
+        } else {
+            sem = &slot->sem;
+            curr->semaphores++;
+            slot->threadId = pthread_self();
+        }
+    }
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, NULL);
     return sem;
 }
 
