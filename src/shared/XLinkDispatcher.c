@@ -1102,9 +1102,8 @@ static xLinkEventPriv_t* searchForReadyEvent(xLinkSchedulerState_t* curr)
 }
 
 static xLinkEventPriv_t* getNextQueueElemToProc(eventQueueHandler_t *q ){
-    xLinkEventPriv_t* event = NULL;
-    if (q->cur != q->curProc) {
-        event = getNextElementWithState(q->base, q->end, q->curProc, EVENT_ALLOCATED);
+    xLinkEventPriv_t* event = getNextElementWithState(q->base, q->end, q->curProc, EVENT_ALLOCATED);
+    if (event != NULL) {
         q->curProc = event;
         CIRCULAR_INCREMENT_BASE(q->curProc, q->end, q->base);
     }
