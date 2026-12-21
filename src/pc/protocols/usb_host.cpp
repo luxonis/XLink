@@ -3,6 +3,7 @@
 
 // std
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <algorithm>
 #include <string>
@@ -705,11 +706,16 @@ libusb_error getLibusbDeviceMxId(XLinkDeviceState_t state, std::string devicePat
 
 }
 
+// The thread of each Gate transaction (beginGate) of this process, by device name: a thread cannot wait for its own.
+static std::mutex gateTransactionsMutex;
+static std::map<std::string, std::thread::id> gateTransactions;
+
 struct XLinkGateTransaction {
     libusb_device_handle* handle = nullptr;
     UsbInterface interface;
     bool attempted = false;
     int error = LIBUSB_SUCCESS;
+    std::string registeredName;
 
     XLinkGateTransaction() = default;
     XLinkGateTransaction(const XLinkGateTransaction&) = delete;
@@ -811,6 +817,11 @@ struct XLinkGateTransaction {
             }
             libusb_close(handle);
             handle = nullptr;
+        }
+        if(!registeredName.empty()) {
+            std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+            gateTransactions.erase(registeredName);
+            registeredName.clear();
         }
         return error != LIBUSB_SUCCESS ? error : rc;
     }
@@ -2081,6 +2092,12 @@ int usbPlatformWrite(XLinkProtocol_t protocol, void *fdKey, void *data, int size
     return rc;
 }
 
+// Every host process claims the Gate interface for its own short transactions: discovery of each device, and the
+// session requests of the process that uses it. A claim that another process or thread holds is retried until it is
+// free; one that this thread's own transaction holds fails at once (transactions never interleave).
+static constexpr auto GATE_BUSY_TIMEOUT = std::chrono::seconds(5);
+static constexpr auto GATE_BUSY_RETRY = std::chrono::milliseconds(10);
+
 static int beginGate(const char* name, XLinkGateTransaction** transaction, bool synchronize)
 {
     if(transaction == nullptr) return LIBUSB_ERROR_INVALID_PARAM;
@@ -2088,16 +2105,32 @@ static int beginGate(const char* name, XLinkGateTransaction** transaction, bool 
     if(name == nullptr) return LIBUSB_ERROR_INVALID_PARAM;
     std::unique_ptr<XLinkGateTransaction> opened(new(std::nothrow) XLinkGateTransaction);
     if(!opened) return LIBUSB_ERROR_NO_MEM;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if(context == nullptr) return LIBUSB_ERROR_NO_DEVICE;
-        libusb_device* device = nullptr;
-        if(refLibusbDeviceByNameWithInterface(name, UsbFunction::Gate, &device) != X_LINK_PLATFORM_SUCCESS || device == nullptr) {
-            return LIBUSB_ERROR_NO_DEVICE;
+    const auto deadline = std::chrono::steady_clock::now() + GATE_BUSY_TIMEOUT;
+    while(true) {
+        int rc;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(context == nullptr) return LIBUSB_ERROR_NO_DEVICE;
+            libusb_device* device = nullptr;
+            if(refLibusbDeviceByNameWithInterface(name, UsbFunction::Gate, &device) != X_LINK_PLATFORM_SUCCESS || device == nullptr) {
+                return LIBUSB_ERROR_NO_DEVICE;
+            }
+            rc = opened->open(device);
+            libusb_unref_device(device);
         }
-        const int rc = opened->open(device);
-        libusb_unref_device(device);
-        if(rc != LIBUSB_SUCCESS) return rc;
+        if(rc == LIBUSB_SUCCESS) break;
+        opened->finish(XLINK_GATE_COMPLETE);
+        if(rc != LIBUSB_ERROR_BUSY || std::chrono::steady_clock::now() + GATE_BUSY_RETRY > deadline) return rc;
+        {
+            std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+            const auto held = gateTransactions.find(name);
+            if(held != gateTransactions.end() && held->second == std::this_thread::get_id()) return rc;
+        }
+        std::this_thread::sleep_for(GATE_BUSY_RETRY);
+    }
+    {
+        std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+        if(gateTransactions.emplace(name, std::this_thread::get_id()).second) opened->registeredName = name;
     }
     if(synchronize) {
         const int rc = opened->synchronize();

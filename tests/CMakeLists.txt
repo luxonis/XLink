@@ -150,7 +150,7 @@ if(UNIX AND NOT APPLE AND NOT BUILD_SHARED_LIBS)
                              get_configuration claim_interface release_interface set_interface_alt_setting bulk_transfer)
                 target_link_libraries(usb_interfaces_test "-Wl,--wrap=libusb_${function}")
             endforeach()
-            set_tests_properties(usb_interfaces_test PROPERTIES TIMEOUT 5)
+            set_tests_properties(usb_interfaces_test PROPERTIES TIMEOUT 15)  # one bounded 5 s wait for a Gate claim
             if(XLINK_LIBUSB_SYSTEM)
                 target_include_directories(usb_interfaces_test PRIVATE "${LIBUSB_INCLUDE_DIR}")
             else()

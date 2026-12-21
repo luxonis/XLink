@@ -6,6 +6,8 @@
 #include <libusb-1.0/libusb.h>
 #endif
 
+#include <chrono>
+#include <thread>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -18,7 +20,7 @@ namespace {
 auto* device = reinterpret_cast<libusb_device*>(0x1000);
 uintptr_t nextHandle = 0x2000;
 std::map<int, libusb_device_handle*> owners;
-int resets = 0, resetError = 0, transferError = 0, claimError = 0;
+int resets = 0, resetError = 0, transferError = 0, claimError = 0, claimErrors = 0, claimAttempts = 0;
 libusb_device* devices[] = {device, nullptr};
 libusb_endpoint_descriptor endpoints[3][2]{};
 libusb_interface_descriptor descriptors[3]{};
@@ -52,7 +54,7 @@ void checkReleased() {
 
 void layout(bool legacy = false, SyncReply sync = SyncReply::None) {
     checkReleased();
-    resets = resetError = transferError = claimError = 0;
+    resets = resetError = transferError = claimError = claimErrors = claimAttempts = 0;
     staleReads.clear();
     staleError = deviceResets = 0;
     config = {};
@@ -190,7 +192,8 @@ int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle*, uint8_t ind
 int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle*, int) { return 0; }
 int __wrap_libusb_get_configuration(libusb_device_handle*, int* value) { *value = 1; return 0; }
 int __wrap_libusb_claim_interface(libusb_device_handle* handle, int number) {
-    if(claimError) return claimError;
+    ++claimAttempts;
+    if(claimError && claimErrors-- != 0) return claimError;
     if(owners.count(number)) return LIBUSB_ERROR_BUSY;
     claimed = number;
     owners[number] = handle;
@@ -374,7 +377,9 @@ int main(int argc, char** argv) {
             require(usbPlatformGateBegin("1.10", &transaction) == 0, "Transaction open failed");
             require(usbPlatformGateTransactionWrite(transaction, data, sizeof(data), 10) == 0, "Transaction write failed");
             XLinkGateTransaction* second = nullptr;
+            const auto secondSince = std::chrono::steady_clock::now();
             require(usbPlatformGateBegin("1.10", &second) == LIBUSB_ERROR_BUSY && second == nullptr, "Another client interleaved an exchange");
+            require(std::chrono::steady_clock::now() - secondSince < std::chrono::seconds(1), "A transaction waited for this process's own");
             require(discovered() == 0, "Discovery entered an active transaction");
             require(resets == 0, "Failed claim reset another client's transaction");
             require(usbPlatformGateTransactionRead(transaction, data, sizeof(data), 10) == 0 && data[0] == 0x5a, "Transaction lost its response");
@@ -394,8 +399,26 @@ int main(int argc, char** argv) {
         require(usbPlatformGateTransactionRead(transaction, data, sizeof(data), 10) == LIBUSB_ERROR_TIMEOUT, "Transfer error changed");
         require(usbPlatformGateEnd(transaction, XLINK_GATE_ABORTED) == LIBUSB_ERROR_TIMEOUT && resets == 1, "Reset failure hid the transfer error");
         layout();
+        require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open the first thread's exchange");
+        XLinkGateTransaction* waited = nullptr;
+        int waitedResult = LIBUSB_ERROR_OTHER;
+        std::thread waiter([&] { waitedResult = usbPlatformGateBegin("1.10", &waited); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0, "The first thread's exchange did not close");
+        waiter.join();
+        require(waitedResult == 0 && claimAttempts > 2, "A thread did not wait for another thread's exchange");
+        require(usbPlatformGateEnd(waited, XLINK_GATE_COMPLETE) == 0, "The waited exchange did not close");
+        layout();
         claimError = LIBUSB_ERROR_BUSY;
+        claimErrors = 3;  // another process holds the Gate interface for a moment
+        require(usbPlatformGateBegin("1.10", &transaction) == 0 && claimAttempts == 4 && resets == 0, "Claim did not wait for another process");
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0, "Waited claim did not close");
+        layout();
+        claimError = LIBUSB_ERROR_BUSY;
+        claimErrors = -1;  // and keeps it
+        const auto busySince = std::chrono::steady_clock::now();
         require(usbPlatformGateBegin("1.10", &transaction) == LIBUSB_ERROR_BUSY && transaction == nullptr && resets == 0, "Failed claim leaked or reset");
+        require(std::chrono::steady_clock::now() - busySince < std::chrono::seconds(7), "Claim wait was not bounded");
         layout();
         failOpen = true;
         require(usbPlatformGateBegin("1.10", &transaction) != 0 && transaction == nullptr && resets == 0, "Failed open leaked or reset");
