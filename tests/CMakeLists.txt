@@ -77,6 +77,10 @@ xlink_add_test(multithreading_search_test multithreading_search_test.cpp)
 # RTT test
 xlink_add_test(rtt_test rtt_test.cpp)
 
+xlink_add_test(semaphore_timedwait_test semaphore_timedwait_test.cpp)
+target_include_directories(semaphore_timedwait_test PRIVATE ${XLINK_PLATFORM_INCLUDE})
+set_tests_properties(semaphore_timedwait_test PROPERTIES TIMEOUT 30)
+
 # WIP
 # Throughput test
 # xlink_add_test(throughput_test throughput_test.cpp)
