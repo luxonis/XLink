@@ -944,7 +944,8 @@ static void postAndMarkEventServed(xLinkEventPriv_t *event, RetiredLeases* retir
 
 static void dropEvent(xLinkEventPriv_t* event, RetiredLeases* retired)
 {
-    if (event->packet.payloadLease) XLINK_EVENT_NOT_ACKNOWLEDGE(&event->packet);
+    // A dropped PING was not answered: XLinkConnect must not report the link up
+    if (event->packet.payloadLease || event->packet.header.type == XLINK_PING_REQ) XLINK_EVENT_NOT_ACKNOWLEDGE(&event->packet);
     postAndMarkEventServed(event, retired);
 }
 
