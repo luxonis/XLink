@@ -6,6 +6,8 @@
 #include <libusb-1.0/libusb.h>
 #endif
 
+#include <chrono>
+#include <thread>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -18,7 +20,7 @@ namespace {
 auto* device = reinterpret_cast<libusb_device*>(0x1000);
 uintptr_t nextHandle = 0x2000;
 std::map<int, libusb_device_handle*> owners;
-int resets = 0, resetError = 0, transferError = 0, claimError = 0;
+int resets = 0, resetError = 0, transferError = 0, claimError = 0, claimErrors = 0, claimAttempts = 0;
 libusb_device* devices[] = {device, nullptr};
 libusb_endpoint_descriptor endpoints[3][2]{};
 libusb_interface_descriptor descriptors[3]{};
@@ -39,6 +41,12 @@ std::vector<std::vector<unsigned char>> syncRequests;
 unsigned syncReadCount = 0, userWrites = 0;
 bool syncPending = false;
 std::vector<unsigned char> syncHeader;
+std::deque<int> staleReads;  // sizes of the replies that an earlier session left in the Device IN endpoint
+int staleError = 0, deviceResets = 0;
+int refusedTransfers = 0;  // transfers to refuse for the lack of usbfs memory, -1: every one
+bool recordTransfers = false;
+std::vector<int> transferSizes;
+std::vector<unsigned char> transferredData;
 
 void require(bool condition, const char* message) {
     if(!condition) throw std::runtime_error(message);
@@ -50,7 +58,12 @@ void checkReleased() {
 
 void layout(bool legacy = false, SyncReply sync = SyncReply::None) {
     checkReleased();
-    resets = resetError = transferError = claimError = 0;
+    resets = resetError = transferError = claimError = claimErrors = claimAttempts = 0;
+    staleReads.clear();
+    staleError = deviceResets = refusedTransfers = 0;
+    recordTransfers = false;
+    transferSizes.clear();
+    transferredData.clear();
     config = {};
     config.bNumInterfaces = 3;
     config.interface = interfaces;
@@ -104,6 +117,48 @@ void transfers() {
     require(resets == 0, "Successful legacy chunks reset Gate endpoints");
     usbPlatformClose(X_LINK_USB_EP, key);
     require(released == descriptors[2].bInterfaceNumber, "Device close released the wrong interface");
+    checkReleased();
+}
+
+// Connect to a Device whose IN endpoint holds the replies of an earlier session
+void staleInput(std::deque<int> replies, int error) {
+    layout();
+    staleReads = replies;
+    staleError = error;
+    void* key = nullptr;
+    unsigned char data[16]{};
+    require(usbPlatformConnect(X_LINK_USB_EP, "1.10", "1.10", &key) == 0, "Device connect failed on stale input");
+    require(staleReads.empty(), "Connect left stale input for the new session");
+    require(deviceResets == (error ? 1 : 0), "Wrong recovery of the Device endpoint");
+    require(usbPlatformRead(X_LINK_USB_EP, key, data, sizeof(data)) == 0 && data[0] == 0x5a, "The new session lost its first reply");
+    usbPlatformClose(X_LINK_USB_EP, key);
+    checkReleased();
+}
+
+// A firmware package is larger than one transfer can be when other processes use the usbfs memory
+void largeGateTransfer() {
+    constexpr int MIB = 1024 * 1024;
+    std::vector<unsigned char> package(2 * MIB + 12345);
+    for(size_t i = 0; i < package.size(); ++i) package[i] = static_cast<unsigned char>(i * 7 + i / 4096);
+    XLinkGateTransaction* transaction = nullptr;
+    for(int refused : {0, 3}) {
+        layout();
+        require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open a large exchange");
+        recordTransfers = true;
+        refusedTransfers = refused;
+        require(usbPlatformGateTransactionWrite(transaction, package.data(), static_cast<int>(package.size()), 1000) == 0, "Large write failed");
+        require(transferSizes == std::vector<int>{MIB, MIB, 12345}, "Large write did not use 1 MiB pieces");
+        require(transferredData == package, "Large write changed the data");
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0 && resets == 0, "Large exchange did not close");
+    }
+    layout();
+    require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open a refused exchange");
+    refusedTransfers = -1;
+    const auto since = std::chrono::steady_clock::now();
+    require(usbPlatformGateTransactionWrite(transaction, package.data(), static_cast<int>(package.size()), 100) == LIBUSB_ERROR_NO_MEM, "Refused write changed its error");
+    require(std::chrono::steady_clock::now() - since < std::chrono::seconds(1), "Refused write ignored its timeout");
+    refusedTransfers = 0;
+    usbPlatformGateEnd(transaction, XLINK_GATE_ABORTED);
     checkReleased();
 }
 
@@ -171,7 +226,8 @@ int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle*, uint8_t ind
 int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle*, int) { return 0; }
 int __wrap_libusb_get_configuration(libusb_device_handle*, int* value) { *value = 1; return 0; }
 int __wrap_libusb_claim_interface(libusb_device_handle* handle, int number) {
-    if(claimError) return claimError;
+    ++claimAttempts;
+    if(claimError && claimErrors-- != 0) return claimError;
     if(owners.count(number)) return LIBUSB_ERROR_BUSY;
     claimed = number;
     owners[number] = handle;
@@ -184,6 +240,11 @@ int __wrap_libusb_release_interface(libusb_device_handle* handle, int number) {
     return 0;
 }
 int __wrap_libusb_set_interface_alt_setting(libusb_device_handle* handle, int number, int alt) {
+    if(number == descriptors[2].bInterfaceNumber) {
+        require(owners.at(number) == handle && alt == 0, "Reset did not own the Device interface");
+        ++deviceResets;
+        return 0;
+    }
     require(owners.at(number) == handle && number == descriptors[1].bInterfaceNumber && alt == 0, "Reset did not own the Gate interface");
     ++resets;
     return resetError;
@@ -193,7 +254,23 @@ int __wrap_libusb_bulk_transfer(libusb_device_handle*, unsigned char endpoint, u
         *actual = 0;
         return LIBUSB_ERROR_NO_MEM;
     }
+    if(refusedTransfers != 0) {
+        if(refusedTransfers > 0) --refusedTransfers;
+        *actual = 0;
+        return LIBUSB_ERROR_NO_MEM;
+    }
     transferredEndpoint = endpoint;
+    if(endpoint == endpoints[2][0].bEndpointAddress && length == 64 * 1024) {
+        *actual = 0;
+        if(staleReads.empty()) return staleError ? staleError : LIBUSB_ERROR_TIMEOUT;
+        *actual = staleReads.front();
+        staleReads.pop_front();
+        return 0;
+    }
+    if(recordTransfers) {
+        transferSizes.push_back(length);
+        if(!(endpoint & LIBUSB_ENDPOINT_IN)) transferredData.insert(transferredData.end(), data, data + length);
+    }
     if(syncReply != SyncReply::None && !(endpoint & LIBUSB_ENDPOINT_IN)) {
         if(length >= 8 && data[0] == 13 && data[4] == 16) {
             require(descriptors[1].bInterfaceProtocol == 1 && length == 8, "SYNC header must be a separate eight-byte transfer");
@@ -310,6 +387,12 @@ int main(int argc, char** argv) {
         for(auto& descriptor : descriptors) descriptor.iInterface = 0;
         transfers();
 
+        staleInput({}, 0);
+        staleInput({16, 64 * 1024, 100}, 0);
+        staleInput({16}, LIBUSB_ERROR_PIPE);
+        staleInput({}, LIBUSB_ERROR_IO);
+        largeGateTransfer();
+
         unsigned char data[16]{};
         layout(true);
         names[1] = "Unrelated debug function";
@@ -338,7 +421,9 @@ int main(int argc, char** argv) {
             require(usbPlatformGateBegin("1.10", &transaction) == 0, "Transaction open failed");
             require(usbPlatformGateTransactionWrite(transaction, data, sizeof(data), 10) == 0, "Transaction write failed");
             XLinkGateTransaction* second = nullptr;
+            const auto secondSince = std::chrono::steady_clock::now();
             require(usbPlatformGateBegin("1.10", &second) == LIBUSB_ERROR_BUSY && second == nullptr, "Another client interleaved an exchange");
+            require(std::chrono::steady_clock::now() - secondSince < std::chrono::seconds(1), "A transaction waited for this process's own");
             require(discovered() == 0, "Discovery entered an active transaction");
             require(resets == 0, "Failed claim reset another client's transaction");
             require(usbPlatformGateTransactionRead(transaction, data, sizeof(data), 10) == 0 && data[0] == 0x5a, "Transaction lost its response");
@@ -358,8 +443,26 @@ int main(int argc, char** argv) {
         require(usbPlatformGateTransactionRead(transaction, data, sizeof(data), 10) == LIBUSB_ERROR_TIMEOUT, "Transfer error changed");
         require(usbPlatformGateEnd(transaction, XLINK_GATE_ABORTED) == LIBUSB_ERROR_TIMEOUT && resets == 1, "Reset failure hid the transfer error");
         layout();
+        require(usbPlatformGateBegin("1.10", &transaction) == 0, "Failed to open the first thread's exchange");
+        XLinkGateTransaction* waited = nullptr;
+        int waitedResult = LIBUSB_ERROR_OTHER;
+        std::thread waiter([&] { waitedResult = usbPlatformGateBegin("1.10", &waited); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0, "The first thread's exchange did not close");
+        waiter.join();
+        require(waitedResult == 0 && claimAttempts > 2, "A thread did not wait for another thread's exchange");
+        require(usbPlatformGateEnd(waited, XLINK_GATE_COMPLETE) == 0, "The waited exchange did not close");
+        layout();
         claimError = LIBUSB_ERROR_BUSY;
+        claimErrors = 3;  // another process holds the Gate interface for a moment
+        require(usbPlatformGateBegin("1.10", &transaction) == 0 && claimAttempts == 4 && resets == 0, "Claim did not wait for another process");
+        require(usbPlatformGateEnd(transaction, XLINK_GATE_COMPLETE) == 0, "Waited claim did not close");
+        layout();
+        claimError = LIBUSB_ERROR_BUSY;
+        claimErrors = -1;  // and keeps it
+        const auto busySince = std::chrono::steady_clock::now();
         require(usbPlatformGateBegin("1.10", &transaction) == LIBUSB_ERROR_BUSY && transaction == nullptr && resets == 0, "Failed claim leaked or reset");
+        require(std::chrono::steady_clock::now() - busySince < std::chrono::seconds(7), "Claim wait was not bounded");
         layout();
         failOpen = true;
         require(usbPlatformGateBegin("1.10", &transaction) != 0 && transaction == nullptr && resets == 0, "Failed open leaked or reset");

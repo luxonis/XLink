@@ -3,6 +3,7 @@
 
 // std
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <algorithm>
 #include <string>
@@ -705,11 +706,16 @@ libusb_error getLibusbDeviceMxId(XLinkDeviceState_t state, std::string devicePat
 
 }
 
+// The thread of each Gate transaction (beginGate) of this process, by device name: a thread cannot wait for its own.
+static std::mutex gateTransactionsMutex;
+static std::map<std::string, std::thread::id> gateTransactions;
+
 struct XLinkGateTransaction {
     libusb_device_handle* handle = nullptr;
     UsbInterface interface;
     bool attempted = false;
     int error = LIBUSB_SUCCESS;
+    std::string registeredName;
 
     XLinkGateTransaction() = default;
     XLinkGateTransaction(const XLinkGateTransaction&) = delete;
@@ -791,13 +797,47 @@ struct XLinkGateTransaction {
         if(size < 0 || timeout < 0 || (size != 0 && data == nullptr)) return LIBUSB_ERROR_INVALID_PARAM;
         if(error != LIBUSB_SUCCESS) return error;
         attempted = true;
-        int transferred = 0;
-        error = libusb_bulk_transfer(handle, read ? interface.input : interface.output,
-                                     static_cast<unsigned char*>(data), size, &transferred, timeout);
-        if(error == LIBUSB_SUCCESS && transferred != size) error = LIBUSB_ERROR_IO;
+        // Linux usbfs charges each transfer in flight to one memory budget that all host processes share (16 MiB by
+        // default), and refuses a transfer that does not fit. A firmware package sent as a single transfer can be
+        // refused while another process streams from its device. Move the data in 1 MiB pieces instead: a whole
+        // number of packets at every USB speed, so the device still sees one transfer. Wait for a refused piece
+        // until other transfers free their memory.
+        using namespace std::chrono;
+        constexpr int CHUNK = DEFAULT_CHUNKSZ;
+        constexpr auto NO_MEM_RETRY = milliseconds(10);
+        constexpr auto NO_MEM_TIMEOUT = seconds(5);
+        const auto start = steady_clock::now();
+        const auto deadline = start + milliseconds(timeout);
+        auto* bytes = static_cast<unsigned char*>(data);
+        int done = 0;
+        bool refused = false;
+        do {
+            int wait = 0;  // libusb: no timeout
+            if(timeout != 0) {
+                wait = static_cast<int>(duration_cast<milliseconds>(deadline - steady_clock::now()).count());
+                if(wait <= 0) {
+                    error = LIBUSB_ERROR_TIMEOUT;
+                    break;
+                }
+            }
+            const int request = (std::min)(size - done, CHUNK);
+            int transferred = 0;
+            error = libusb_bulk_transfer(handle, read ? interface.input : interface.output, bytes + done, request, &transferred, wait);
+            done += transferred;
+            if(error == LIBUSB_ERROR_NO_MEM && transferred == 0) {
+                const auto now = steady_clock::now();
+                if(now + NO_MEM_RETRY < start + NO_MEM_TIMEOUT && (timeout == 0 || now + NO_MEM_RETRY < deadline)) {
+                    if(!refused) mvLog(MVLOG_WARN, "Gate USB %s of %d bytes refused (%s), retrying", read ? "read" : "write", request, libusb_error_name(error));
+                    refused = true;
+                    error = LIBUSB_SUCCESS;
+                    std::this_thread::sleep_for(NO_MEM_RETRY);
+                    continue;
+                }
+            }
+            if(error == LIBUSB_SUCCESS && transferred != request) error = LIBUSB_ERROR_IO;
+        } while(error == LIBUSB_SUCCESS && done < size);
         if(error != LIBUSB_SUCCESS) {
-            mvLog(MVLOG_ERROR, "Gate USB %s failed: %s (%d of %d bytes)",
-                  read ? "read" : "write", libusb_error_name(error), transferred, size);
+            mvLog(MVLOG_ERROR, "Gate USB %s failed: %s (%d of %d bytes)", read ? "read" : "write", libusb_error_name(error), done, size);
         }
         return error;
     }
@@ -811,6 +851,11 @@ struct XLinkGateTransaction {
             }
             libusb_close(handle);
             handle = nullptr;
+        }
+        if(!registeredName.empty()) {
+            std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+            gateTransactions.erase(registeredName);
+            registeredName.clear();
         }
         return error != LIBUSB_SUCCESS ? error : rc;
     }
@@ -851,6 +896,33 @@ const char* xlink_libusb_strerror(int x) {
     return libusb_strerror((libusb_error) x);
 }
 
+
+// A host that exits during a session leaves the replies its device session already queued in the Device IN endpoint,
+// and the device keeps them after it ends that session. The next session would read them as its own replies: its first
+// read fails or misparses, and the endpoint can keep failing every transfer until the interface is reset.
+// The device sends nothing before the host's first request, so everything readable now is stale.
+static void usb_discard_stale_input(libusb_device_handle* handle, const UsbInterface& interface)
+{
+    constexpr int READ_SIZE = 64 * 1024;  // whole packets at every USB speed, so a stale packet cannot overflow it
+    constexpr int READ_TIMEOUT_MS = 20;
+    constexpr size_t DISCARD_LIMIT = 64 * 1024 * 1024;
+    std::vector<unsigned char> buffer(READ_SIZE);
+    size_t discarded = 0;
+    int rc = LIBUSB_SUCCESS;
+    while(discarded < DISCARD_LIMIT) {
+        int transferred = 0;
+        rc = libusb_bulk_transfer(handle, interface.input, buffer.data(), READ_SIZE, &transferred, READ_TIMEOUT_MS);
+        discarded += transferred;
+        if((rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_TIMEOUT) && transferred > 0) continue;
+        break;
+    }
+    if(discarded) mvLog(MVLOG_WARN, "Discarded %zu bytes of stale USB data from a previous session", discarded);
+    if(rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_TIMEOUT) {
+        // An earlier client left the endpoint halted or out of sequence. SET_INTERFACE resets both ends of it.
+        const int reset = libusb_set_interface_alt_setting(handle, interface.number, 0);
+        mvLog(MVLOG_WARN, "Stale USB data read failed (%s), interface reset: %s", xlink_libusb_strerror(rc), xlink_libusb_strerror(reset));
+    }
+}
 
 static libusb_error usb_open_device(XLinkProtocol_t protocol, libusb_device *dev, uint8_t* endpoint, libusb_device_handle*& handle)
 {
@@ -918,6 +990,7 @@ static libusb_error usb_open_device(XLinkProtocol_t protocol, libusb_device *dev
             libusb_close(h);
             return (libusb_error) res;
         }
+        usb_discard_stale_input(h, interface);
         {
             std::lock_guard<std::mutex> lock(interfaceMutex);
             deviceInterfaces[h] = interface;
@@ -2053,6 +2126,12 @@ int usbPlatformWrite(XLinkProtocol_t protocol, void *fdKey, void *data, int size
     return rc;
 }
 
+// Every host process claims the Gate interface for its own short transactions: discovery of each device, and the
+// session requests of the process that uses it. A claim that another process or thread holds is retried until it is
+// free; one that this thread's own transaction holds fails at once (transactions never interleave).
+static constexpr auto GATE_BUSY_TIMEOUT = std::chrono::seconds(5);
+static constexpr auto GATE_BUSY_RETRY = std::chrono::milliseconds(10);
+
 static int beginGate(const char* name, XLinkGateTransaction** transaction, bool synchronize)
 {
     if(transaction == nullptr) return LIBUSB_ERROR_INVALID_PARAM;
@@ -2060,16 +2139,32 @@ static int beginGate(const char* name, XLinkGateTransaction** transaction, bool 
     if(name == nullptr) return LIBUSB_ERROR_INVALID_PARAM;
     std::unique_ptr<XLinkGateTransaction> opened(new(std::nothrow) XLinkGateTransaction);
     if(!opened) return LIBUSB_ERROR_NO_MEM;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if(context == nullptr) return LIBUSB_ERROR_NO_DEVICE;
-        libusb_device* device = nullptr;
-        if(refLibusbDeviceByNameWithInterface(name, UsbFunction::Gate, &device) != X_LINK_PLATFORM_SUCCESS || device == nullptr) {
-            return LIBUSB_ERROR_NO_DEVICE;
+    const auto deadline = std::chrono::steady_clock::now() + GATE_BUSY_TIMEOUT;
+    while(true) {
+        int rc;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(context == nullptr) return LIBUSB_ERROR_NO_DEVICE;
+            libusb_device* device = nullptr;
+            if(refLibusbDeviceByNameWithInterface(name, UsbFunction::Gate, &device) != X_LINK_PLATFORM_SUCCESS || device == nullptr) {
+                return LIBUSB_ERROR_NO_DEVICE;
+            }
+            rc = opened->open(device);
+            libusb_unref_device(device);
         }
-        const int rc = opened->open(device);
-        libusb_unref_device(device);
-        if(rc != LIBUSB_SUCCESS) return rc;
+        if(rc == LIBUSB_SUCCESS) break;
+        opened->finish(XLINK_GATE_COMPLETE);
+        if(rc != LIBUSB_ERROR_BUSY || std::chrono::steady_clock::now() + GATE_BUSY_RETRY > deadline) return rc;
+        {
+            std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+            const auto held = gateTransactions.find(name);
+            if(held != gateTransactions.end() && held->second == std::this_thread::get_id()) return rc;
+        }
+        std::this_thread::sleep_for(GATE_BUSY_RETRY);
+    }
+    {
+        std::lock_guard<std::mutex> lock(gateTransactionsMutex);
+        if(gateTransactions.emplace(name, std::this_thread::get_id()).second) opened->registeredName = name;
     }
     if(synchronize) {
         const int rc = opened->synchronize();
