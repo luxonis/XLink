@@ -67,7 +67,7 @@ streamId_t XLinkOpenStream(linkId_t id, const char* name, int stream_write_size)
         mv_strncpy(event.header.streamName, MAX_STREAM_NAME_LENGTH,
                    name, MAX_STREAM_NAME_LENGTH - 1);
 
-        DispatcherAddEvent(EVENT_LOCAL, &event);
+        XLINK_RET_ERR_IF(DispatcherAddEvent(EVENT_LOCAL, &event) == NULL, INVALID_STREAM_ID);
         XLINK_RET_ERR_IF(
             DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT),
             INVALID_STREAM_ID);
