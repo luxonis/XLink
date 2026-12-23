@@ -55,6 +55,9 @@ int usbPlatformBootFirmware(const deviceDesc_t* deviceDesc, const char* firmware
 int usbPlatformRead(XLinkProtocol_t protocol, void *fd, void *data, int size);
 int usbPlatformWrite(XLinkProtocol_t protocol, void *fd, void *data, int size);
 
+int usbPlatformGetDeviceHandle(XLinkProtocol_t protocol, void *fd, void **handle, int *interfaceNumber);
+void usbPlatformReleaseDeviceHandle(void *handle);
+
 int usbPlatformGateRead(const char *name, void *data, int size, int timeout);
 int usbPlatformGateWrite(const char *name, void *data, int size, int timeout);
 int usbPlatformGateExchange(const char *name, uint32_t requestId, const XLinkGateRequestPart_t *requestParts, int requestPartCount, uint32_t *responseId,
@@ -73,6 +76,9 @@ static inline int usbPlatformBootFirmware(const deviceDesc_t* deviceDesc, const 
 
 static inline int usbPlatformRead(XLinkProtocol_t protocol, void *fd, void *data, int size) { return -1; }
 static inline int usbPlatformWrite(XLinkProtocol_t protocol, void *fd, void *data, int size) { return -1; }
+
+static inline int usbPlatformGetDeviceHandle(XLinkProtocol_t protocol, void *fd, void **handle, int *interfaceNumber) { return -1; }
+static inline void usbPlatformReleaseDeviceHandle(void *handle) {}
 
 static inline int usbPlatformGateRead(const char *name, void *data, int size, int timeout) { return -1; }
 static inline int usbPlatformGateWrite(const char *name, void *data, int size, int timeout) { return -1; }

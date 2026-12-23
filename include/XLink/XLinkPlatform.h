@@ -72,6 +72,9 @@ xLinkPlatformErrorCode_t XLinkPlatformBootBootloader(const char* name, XLinkProt
 xLinkPlatformErrorCode_t XLinkPlatformServer(const char* devPathRead, const char* devPathWrite,
                          XLinkProtocol_t *protocol, void** fd);
 
+xLinkPlatformErrorCode_t XLinkPlatformGetUsbDeviceHandle(xLinkDeviceHandle_t* deviceHandle, void** handle, int* interfaceNumber);
+void XLinkPlatformReleaseUsbDeviceHandle(void* handle);
+
 UsbSpeed_t get_usb_speed();
 const char* get_mx_serial();
 #endif // __DEVICE__

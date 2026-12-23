@@ -222,20 +222,18 @@ UsbSpeed_t XLinkGetUSBSpeed(linkId_t id);
 const char* XLinkGetMxSerial(linkId_t id);
 
 /**
- * @brief Lends out the libusb device handle under a USB link (host side) and the interface XLink claimed on it, so the
- *        caller can use that interface's other endpoints next to XLink's own (its first bulk IN/OUT pair)
- * @note Only in builds with libusb (XLINK_ENABLE_LIBUSB). Give it back with XLinkReleaseUsbDeviceHandle: if the link
- *       closes meanwhile (device gone, reset), XLink closes the handle only then, so it is never used after a free;
- *       transfers on it fail in the meantime.
+ * @brief Lends the libusb device handle of a USB link, to use the endpoints of its interface that XLink does not use
+ * @note The handle stays open until XLinkReleaseUsbDeviceHandle, also when the link closes before that. After the link
+ *       closes, do not start new transfers on the handle.
  * @param[in] id - link Id obtained from XLinkConnect in the handler parameter
  * @param[out] handle - the libusb_device_handle*
- * @param[out] interfaceNumber - the claimed interface
- * @return X_LINK_SUCCESS, or X_LINK_ERROR when the link is not a host USB link
+ * @param[out] interfaceNumber - the interface that XLink claimed
+ * @return Status code of the operation: X_LINK_SUCCESS (0) for success, X_LINK_ERROR when the link is not a host USB link
  */
 XLinkError_t XLinkGetUsbDeviceHandle(linkId_t id, void** handle, int* interfaceNumber);
 
 /**
- * @brief Gives back a handle from XLinkGetUsbDeviceHandle (once per successful call)
+ * @brief Gives back the handle, once for each successful XLinkGetUsbDeviceHandle call
  */
 void XLinkReleaseUsbDeviceHandle(void* handle);
 
