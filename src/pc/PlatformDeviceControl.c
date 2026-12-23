@@ -289,6 +289,23 @@ xLinkPlatformErrorCode_t XLinkPlatformCloseRemote(xLinkDeviceHandle_t* deviceHan
 
 }
 
+xLinkPlatformErrorCode_t XLinkPlatformGetUsbDeviceHandle(xLinkDeviceHandle_t* deviceHandle, void** handle, int* interfaceNumber)
+{
+    switch (deviceHandle->protocol) {
+        case X_LINK_USB_VSC:
+        case X_LINK_USB_EP:
+            return usbPlatformGetDeviceHandle(deviceHandle->protocol, deviceHandle->xLinkFD, handle, interfaceNumber);
+
+        default:
+            return X_LINK_PLATFORM_INVALID_PARAMETERS;
+    }
+}
+
+void XLinkPlatformReleaseUsbDeviceHandle(void* handle)
+{
+    usbPlatformReleaseDeviceHandle(handle);
+}
+
 // ------------------------------------
 // XLinkPlatform API implementation. End.
 // ------------------------------------

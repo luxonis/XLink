@@ -539,6 +539,19 @@ const char* XLinkGetMxSerial(linkId_t id){
     return link->mxSerialId;
 }
 
+XLinkError_t XLinkGetUsbDeviceHandle(linkId_t id, void** handle, int* interfaceNumber)
+{
+    XLINK_RET_IF(handle == NULL || interfaceNumber == NULL);
+    xLinkDesc_t* link = getLinkById(id);
+    XLINK_RET_IF(link == NULL);
+    return XLinkPlatformGetUsbDeviceHandle(&link->deviceHandle, handle, interfaceNumber) ? X_LINK_ERROR : X_LINK_SUCCESS;
+}
+
+void XLinkReleaseUsbDeviceHandle(void* handle)
+{
+    XLinkPlatformReleaseUsbDeviceHandle(handle);
+}
+
 // ------------------------------------
 // API implementation. End.
 // ------------------------------------
