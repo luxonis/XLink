@@ -43,6 +43,7 @@ extern "C"
 typedef struct {
     sem_t psem;
     int refs;
+    int posts;
 } XLink_sem_t;
 
 //
@@ -68,6 +69,7 @@ int XLink_sem_trywait(XLink_sem_t* sem);
 
 int XLink_sem_set_refs(XLink_sem_t* sem, int refs);
 int XLink_sem_get_refs(XLink_sem_t* sem, int *sval);
+int XLink_sem_get_posts(XLink_sem_t* sem, int *posts);
 
 #ifdef __cplusplus
 }
