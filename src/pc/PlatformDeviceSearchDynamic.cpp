@@ -20,7 +20,7 @@
 xLinkPlatformErrorCode_t XLinkPlatformFindDevicesDynamic(const deviceDesc_t in_deviceRequirements,
                                                      deviceDesc_t* out_foundDevices, unsigned sizeFoundDevices,
                                                      unsigned int *out_amountOfFoundDevices, int timeoutMs, bool (*cb)(deviceDesc_t*, unsigned int)) {
-    memset(out_foundDevices, sizeFoundDevices, sizeof(deviceDesc_t));
+    memset(out_foundDevices, 0, sizeFoundDevices * sizeof(deviceDesc_t));
     unsigned numFoundDevices = 0;
     *out_amountOfFoundDevices = 0;
 

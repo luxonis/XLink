@@ -5,119 +5,75 @@
 #define MVLOG_UNIT_NAME tcpip_memshd
 #include "XLinkLog.h"
 
-#include <signal.h>
-
-#include <atomic>
-#include <condition_variable>
-#include <thread>
-
-#include <cstdio>
-
 #if defined(__unix__)
+
+#include "../PlatformDeviceFd.h"
+#include <cerrno>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 int tcpipOrLocalShdmemPlatformServer(XLinkProtocol_t *protocol, const char *devPathRead, const char *devPathWrite, void **fd)
 {
-    std::mutex connectionMutex;
-    std::condition_variable cv;
+    (void)devPathRead;
+    const int gateListener = shdmemPlatformListen(SHDMEM_GATE_SOCKET);
+#if defined(__linux__)
+    const int legacyListener = shdmemPlatformListen(SHDMEM_DEFAULT_SOCKET);
+#endif
+    struct pollfd listeners[] = {
+        {gateListener, POLLIN, 0},
+#if defined(__linux__)
+        {legacyListener, POLLIN, 0},
+#endif
+        {static_cast<int>(tcpipPlatformListen(devPathWrite)), POLLIN, 0},
+    };
+    constexpr auto count = sizeof(listeners) / sizeof(*listeners);
+    int available = 0;
+    for (const auto& listener : listeners) available += listener.fd >= 0;
 
-    bool isShdmemThreadFinished = false;
-    bool isTcpIpThreadFinished = false;
-
-    int retTcpIp = -1, retShdmem = -1;
-    void *fdTcpIp = nullptr, *fdShdmem = nullptr;
-    long tcpIpSockFd = -1, shdmemSockFd = -1;
-
-    auto threadShdmem = std::thread([&connectionMutex,
-		                     &cv,
-				     &isShdmemThreadFinished,
-				     &retShdmem,
-				     &fdShdmem,
-				     &shdmemSockFd](){
-        auto ret = shdmemPlatformServer(SHDMEM_DEFAULT_SOCKET, SHDMEM_DEFAULT_SOCKET, &fdShdmem, &shdmemSockFd);
-        {
-            std::unique_lock<std::mutex> l(connectionMutex);
-            retShdmem = ret;
-            isShdmemThreadFinished = true;
+    int status = X_LINK_PLATFORM_ERROR;
+    while (available > 0 && status != X_LINK_SUCCESS) {
+        const int ready = poll(listeners, count, -1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) break;
+        for (size_t i = 0; i < count; ++i) {
+            auto& listener = listeners[i];
+            if (!listener.revents) continue;
+            if (listener.revents & POLLIN) {
+                if (i == count - 1) {
+                    status = tcpipPlatformAccept(listener.fd, fd);
+                    if (status == X_LINK_SUCCESS) *protocol = X_LINK_TCP_IP;
+                } else {
+                    int client;
+                    do {
+                        client = accept(listener.fd, nullptr, nullptr);
+                    } while (client < 0 && errno == EINTR);
+                    if (client >= 0) {
+                        *fd = createPlatformDeviceFdKey(reinterpret_cast<void*>(static_cast<uintptr_t>(client)));
+                        *protocol = X_LINK_LOCAL_SHDMEM;
+                        status = X_LINK_SUCCESS;
+                    }
+                }
+            }
+            if (status == X_LINK_SUCCESS) break;
+            close(listener.fd);
+            listener.fd = -1;
+            --available;
         }
-        cv.notify_one();
-    });
-
-    auto threadTcpip = std::thread([&connectionMutex,
-		                    &cv,
-				    &isTcpIpThreadFinished,
-				    &retTcpIp,
-				    &devPathRead,
-				    &devPathWrite,
-				    &fdTcpIp,
-				    &tcpIpSockFd]() {
-        auto ret = tcpipPlatformServer(devPathRead, devPathWrite, &fdTcpIp, &tcpIpSockFd);
-        {
-            std::unique_lock<std::mutex> l(connectionMutex);
-            retTcpIp = ret;
-            isTcpIpThreadFinished = true;
-        }
-        cv.notify_one();
-    });
-
-    {
-        std::unique_lock<std::mutex> lock(connectionMutex);
-        cv.wait(lock, [&isShdmemThreadFinished, &isTcpIpThreadFinished]{ return isShdmemThreadFinished || isTcpIpThreadFinished; });
-
     }
-
-    // As soon as either one finishes, the other can be cleaned
-    // Use signals, as "accept" cannot be unblocked by "close"ing the underlying socket
-    if(!isTcpIpThreadFinished) {
-	if(tcpIpSockFd >= 0) {
-	    shutdown(tcpIpSockFd, SHUT_RDWR);
-            #if defined(SO_LINGER)
-        	const int set = 0;
-		setsockopt(tcpIpSockFd, SOL_SOCKET, SO_LINGER, (const char*)&set, sizeof(set));
-            #endif
-	    close(tcpIpSockFd);
-	}
-	
-	mvLog(MVLOG_ERROR, "Failed to start server with TCP/IP");
+    for (const auto& listener : listeners) {
+        if (listener.fd >= 0) close(listener.fd);
     }
-
-    if(!isShdmemThreadFinished) {
-	if(shdmemSockFd >= 0) {
-	    shutdown(shdmemSockFd, SHUT_RDWR);
-            #if defined(SO_LINGER)
-        	const int set = 0;
-		setsockopt(shdmemSockFd, SOL_SOCKET, SO_LINGER, (const char*)&set, sizeof(set));
-            #endif
-	    close(shdmemSockFd);
-	}
-	
-	mvLog(MVLOG_ERROR, "Failed to start server with SHDMEM");
-    }
-
-    // Wait for both threads to wrap up
-    if(threadTcpip.joinable()) threadTcpip.join();
-    if(threadShdmem.joinable()) threadShdmem.join();
-
-    // Asign the final protocol (once both threads finalize)
-    if(retTcpIp == 0) {
-        *fd = fdTcpIp;
-	*protocol = X_LINK_TCP_IP;
-    }
-
-    if(retShdmem == X_LINK_SUCCESS) {
-        *fd = fdShdmem;
-	shdmemSetProtocol(protocol, devPathRead, devPathWrite);
-    }
-
-    // if both connected, close TCP_IP
-    if(retTcpIp == 0 && retShdmem == X_LINK_SUCCESS) {
-        tcpipPlatformClose(fdTcpIp);
-    }
-
-    return X_LINK_SUCCESS;
+#if defined(__linux__)
+    if (legacyListener >= 0) unlink(SHDMEM_DEFAULT_SOCKET);
+#else
+    if (gateListener >= 0) unlink(SHDMEM_GATE_SOCKET);
+#endif
+    return status;
 }
 
 int tcpipOrLocalShdmemPlatformConnect(XLinkProtocol_t *protocol, const char *devPathRead, const char *devPathWrite, void **fd) {
-    if(shdmemPlatformConnect(SHDMEM_DEFAULT_SOCKET, SHDMEM_DEFAULT_SOCKET, fd) == X_LINK_SUCCESS) {
+    if(shdmemPlatformConnect(SHDMEM_GATE_SOCKET, SHDMEM_GATE_SOCKET, fd) == X_LINK_SUCCESS) {
 	return shdmemSetProtocol(protocol, devPathRead, devPathWrite);
     }
 
@@ -126,7 +82,7 @@ int tcpipOrLocalShdmemPlatformConnect(XLinkProtocol_t *protocol, const char *dev
 	return X_LINK_SUCCESS;
     }
 
-    return X_LINK_ERROR;
+    return X_LINK_PLATFORM_ERROR;
 }
 
 #else 

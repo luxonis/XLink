@@ -980,21 +980,14 @@ int tcpipPlatformWrite(void *fdKey, void *data, int size)
 }
 
 // TODO add IPv6 to tcpipPlatformConnect()
-int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void **fd, long *sockFd)
+intptr_t tcpipPlatformListen(const char *devPathWrite)
 {
     TCPIP_SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
     if(!tcpip_is_valid_socket(sock))
     {
         mvLog(MVLOG_FATAL, "Couldn't open socket for server");
-        return X_LINK_PLATFORM_ERROR;
+        return -1;
     }
-
-    if (sockFd != nullptr) *sockFd = sock;
-    // Unpublish before closing, so that the caller never sees a closed (and maybe reused) fd
-    auto closeListenSocket = [&]() {
-        if (sockFd != nullptr) *sockFd = -1;
-        tcpip_close_socket(sock);
-    };
 
     int reuse_addr = 1;
     int sc;
@@ -1002,8 +995,8 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
     if(sc < 0)
     {
         mvLog(MVLOG_FATAL, "Couldn't set server socket options");
-        closeListenSocket();
-        return X_LINK_PLATFORM_ERROR;
+        tcpip_close_socket(sock);
+        return -1;
     }
 
     // Disable sigpipe reception on send
@@ -1018,7 +1011,7 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
     int port = TCPIP_LINK_SOCKET_PORT;
     sscanf(devPathWrite, "%16[^:]:%15d", ip, &port);
 
-    struct sockaddr_in serv_addr = {0}, client = {0};
+    struct sockaddr_in serv_addr = {0};
     memset(&serv_addr, 0, sizeof(serv_addr));
     serv_addr.sin_family = AF_INET;
     // Convert address to binary
@@ -1032,17 +1025,23 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
     {
         mvLog(MVLOG_FATAL, "Couldn't bind to server socket");
         perror("bind");
-        closeListenSocket();
-        return X_LINK_PLATFORM_ERROR;
+        tcpip_close_socket(sock);
+        return -1;
     }
 
     if(listen(sock, 1) < 0)
     {
         mvLog(MVLOG_FATAL, "Couldn't listen to server socket");
-        closeListenSocket();
-        return X_LINK_PLATFORM_ERROR;
+        tcpip_close_socket(sock);
+        return -1;
     }
 
+    return static_cast<intptr_t>(sock);
+}
+
+int tcpipPlatformAccept(intptr_t sock, void **fd)
+{
+    struct sockaddr_in client = {};
 #if (defined(_WIN32) || defined(_WIN64) )
     using socklen_portable = int;
 #else
@@ -1051,8 +1050,6 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
 
     socklen_portable len = (socklen_portable) sizeof(client);
     TCPIP_SOCKET connfd = accept(sock, (struct sockaddr*)&client, &len);
-    // Regardless of return, close the listening socket
-    closeListenSocket();
     // Then check if connection was accepted succesfully
     if(!tcpip_is_valid_socket(connfd))
     {
@@ -1074,6 +1071,18 @@ int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void 
     *fd = createPlatformDeviceFdKey((void*) (uintptr_t) connfd);
 
     return 0;
+}
+
+int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void **fd, long *sockFd)
+{
+    (void)devPathRead;
+    const auto listener = tcpipPlatformListen(devPathWrite);
+    if (listener == -1) return X_LINK_PLATFORM_ERROR;
+    if (sockFd != nullptr) *sockFd = listener;
+    const auto result = tcpipPlatformAccept(listener, fd);
+    if (sockFd != nullptr) *sockFd = -1;
+    tcpip_close_socket(listener);
+    return result;
 }
 
 // TODO add IPv6 to tcpipPlatformConnect()

@@ -16,6 +16,11 @@
 #if defined(__unix__)
 
 #define SHDMEM_DEFAULT_SOCKET "/tmp/xlink.sock"
+#if defined(__linux__)
+#define SHDMEM_GATE_SOCKET "@depthai-xlink-rvc4-v2"
+#else
+#define SHDMEM_GATE_SOCKET SHDMEM_DEFAULT_SOCKET
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +31,7 @@ extern "C" {
 int shdmem_initialize();
 
 int shdmemPlatformConnect(const char *devPathRead, const char *devPathWrite, void **desc);
+int shdmemPlatformListen(const char *socketPath);
 int shdmemPlatformServer(const char *devPathRead, const char *devPathWrite, void **desc, long *sockFd);
 int shdmemPlatformClose(void **desc);
 
