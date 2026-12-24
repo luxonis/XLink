@@ -222,6 +222,13 @@ UsbSpeed_t XLinkGetUSBSpeed(linkId_t id);
 const char* XLinkGetMxSerial(linkId_t id);
 
 /**
+ * @brief Returns negotiated protocol for a connected link
+ * @return XLinkProtocol_t for the link, or X_LINK_ANY_PROTOCOL if invalid
+ */
+#define XLINK_HAS_LOCAL_SHM_RING_SUPPORT 1
+XLinkProtocol_t XLinkGetProtocol(linkId_t id);
+
+/**
  * @brief Returns enum string value
  * @return Pointer to null terminated string
  */

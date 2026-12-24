@@ -342,10 +342,8 @@ int dispatcherEventSend(xLinkEvent_t *event, XLinkTimespec* sendTime)
 
 int dispatcherEventReceive(xLinkEvent_t* event){
     // static xLinkEvent_t prevEvent = {0};
-    long fd = -1;
     int rc = XLinkPlatformRead(&event->deviceHandle,
-        &event->header, sizeof(event->header), &fd);
-    (void)fd;
+        &event->header, sizeof(event->header), NULL);
     XLinkTimespec treceive;
     getMonotonicTimestamp(&treceive);
 
@@ -911,6 +909,7 @@ streamPacketDesc_t* movePacketFromStream(streamDesc_t* stream)
 
         // mark packet to no longer own data; keep length for later ack's
         stream->packets[stream->firstPacketUnused].data = NULL;
+        stream->packets[stream->firstPacketUnused].fd = -1;
 
         // update circular buffer indices
         stream->availablePackets--;
@@ -933,6 +932,12 @@ int releasePacketFromStream(streamDesc_t* stream, uint32_t* releasedSize)
     mvLog(MVLOG_DEBUG, "S%d: Got release of %ld , current local fill level is %ld out of %ld %ld\n",
           stream->id, currPack->length, stream->localFillLevel, stream->readSize, stream->writeSize);
 
+#ifdef __unix__
+    if (currPack->fd >= 0) {
+        close((int)currPack->fd);
+        currPack->fd = -1;
+    }
+#endif
     XLinkPlatformDeallocateData(currPack->data,
                                 ALIGN_UP_INT32((int32_t) currPack->length, __CACHE_LINE_SIZE), __CACHE_LINE_SIZE);
 

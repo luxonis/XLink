@@ -213,11 +213,21 @@ XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
     link->peerState = XLINK_UP;
     link->hostClosedFD = 0;
     handler->linkId = link->id;
+    handler->protocol = link->deviceHandle.protocol;
     return X_LINK_SUCCESS;
 }
 
 int XLinkIsDescriptionValid(const deviceDesc_t *in_deviceDesc, const XLinkDeviceState_t state) {
     return XLinkPlatformIsDescriptionValid(in_deviceDesc, state);
+}
+
+XLinkProtocol_t XLinkGetProtocol(linkId_t id)
+{
+    xLinkDesc_t* link = getLinkById(id);
+    if (link == NULL) {
+        return X_LINK_ANY_PROTOCOL;
+    }
+    return link->deviceHandle.protocol;
 }
 
 XLinkError_t XLinkFindFirstSuitableDevice(const deviceDesc_t in_deviceRequirements, deviceDesc_t *out_foundDevice)
@@ -309,6 +319,7 @@ XLinkError_t XLinkConnect(XLinkHandler_t* handler)
 
     link->peerState = XLINK_UP;
     link->hostClosedFD = 0;
+    handler->protocol = link->deviceHandle.protocol;
     handler->linkId = link->id;
     return X_LINK_SUCCESS;
 }

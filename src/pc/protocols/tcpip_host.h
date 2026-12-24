@@ -97,6 +97,8 @@ xLinkPlatformErrorCode_t tcpip_boot_bootloader(const char* name);
 int tcpipPlatformRead(void *fd, void *data, int size);
 int tcpipPlatformWrite(void *fd, void *data, int size);
 int tcpipPlatformConnect(const char *devPathRead, const char *devPathWrite, void **fd);
+intptr_t tcpipPlatformListen(const char *devPathWrite);
+int tcpipPlatformAccept(intptr_t sock, void **fd);
 int tcpipPlatformServer(const char *devPathRead, const char *devPathWrite, void **fd, long *sockFd);
 xLinkPlatformErrorCode_t tcpipPlatformBootBootloader(const char *name);
 int tcpipPlatformClose(void *fd);
