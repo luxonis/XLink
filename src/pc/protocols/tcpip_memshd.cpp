@@ -7,8 +7,9 @@
 
 #include <signal.h>
 
-#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include <cstdio>
@@ -63,34 +64,22 @@ int tcpipOrLocalShdmemPlatformServer(XLinkProtocol_t *protocol, const char *devP
         std::unique_lock<std::mutex> lock(connectionMutex);
         cv.wait(lock, [&isShdmemThreadFinished, &isTcpIpThreadFinished]{ return isShdmemThreadFinished || isTcpIpThreadFinished; });
 
-    }
-
-    // As soon as either one finishes, the other can be cleaned
-    // Use signals, as "accept" cannot be unblocked by "close"ing the underlying socket
-    if(!isTcpIpThreadFinished) {
-	if(tcpIpSockFd >= 0) {
-	    shutdown(tcpIpSockFd, SHUT_RDWR);
-            #if defined(SO_LINGER)
-        	const int set = 0;
-		setsockopt(tcpIpSockFd, SOL_SOCKET, SO_LINGER, (const char*)&set, sizeof(set));
-            #endif
-	    close(tcpIpSockFd);
-	}
-	
-	mvLog(MVLOG_ERROR, "Failed to start server with TCP/IP");
-    }
-
-    if(!isShdmemThreadFinished) {
-	if(shdmemSockFd >= 0) {
-	    shutdown(shdmemSockFd, SHUT_RDWR);
-            #if defined(SO_LINGER)
-        	const int set = 0;
-		setsockopt(shdmemSockFd, SOL_SOCKET, SO_LINGER, (const char*)&set, sizeof(set));
-            #endif
-	    close(shdmemSockFd);
-	}
-	
-	mvLog(MVLOG_ERROR, "Failed to start server with SHDMEM");
+        // As soon as either one finishes, end the accept() of the other one: "close" cannot unblock it, a shutdown of its socket can.
+        // On a busy CPU its thread may not even have created the socket yet, so repeat it until the thread is done, or the join below
+        // never returns. The thread closes its socket itself.
+        const auto stopServer = [&lock, &cv](const bool& isFinished, const long& sockFd) {
+            do {
+                if(!isFinished && sockFd >= 0) shutdown(static_cast<int>(sockFd), SHUT_RDWR);
+            } while(!cv.wait_for(lock, std::chrono::milliseconds(10), [&isFinished]{ return isFinished; }));
+        };
+        if(!isTcpIpThreadFinished) {
+            mvLog(MVLOG_DEBUG, "Connected over SHDMEM, stopping the TCP/IP server\n");
+            stopServer(isTcpIpThreadFinished, tcpIpSockFd);
+        }
+        if(!isShdmemThreadFinished) {
+            mvLog(MVLOG_DEBUG, "Connected over TCP/IP, stopping the SHDMEM server\n");
+            stopServer(isShdmemThreadFinished, shdmemSockFd);
+        }
     }
 
     // Wait for both threads to wrap up
