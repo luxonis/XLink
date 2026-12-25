@@ -79,8 +79,9 @@ int shdmemPlatformServer(const char *devPathRead, const char *devPathWrite, void
     listen(socketFd, 1);
     mvLog(MVLOG_DEBUG, "Waiting for a connection...\n");
     int clientFd = accept(socketFd, NULL, NULL);
-    close(socketFd);
+    // Unpublish before closing, so that the caller never sees a closed (and maybe reused) fd
     if (sockFd != nullptr) *sockFd = -1;
+    close(socketFd);
     if (clientFd < 0) {
 	    mvLog(MVLOG_FATAL, "Socket accept failed");
 	    return X_LINK_ERROR;
