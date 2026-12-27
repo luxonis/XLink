@@ -349,8 +349,9 @@ XLinkError_t XLinkWriteData2(streamId_t streamId, const uint8_t* buffer1, int bu
  * @param[in] streamId – stream link Id obtained from XLinkOpenStream call
  * @param[in] buffer – data buffer to be transmitted
  * @param[in] size – size of the data to be transmitted
- * @param[in] msTimeout – time in milliseconds after which operation times out
- * @return Status code of the operation: X_LINK_SUCCESS (0) for success,  X_LINK_TIMEOUT when msTimeout time passes
+ * @param[in] msTimeout – time in milliseconds to wait until the remote stream has space for the data.
+ * When it has space, the call waits until the data is sent and the remote confirms it, or until the link closes. This can take longer.
+ * @return Status code of the operation: X_LINK_SUCCESS (0) for success, X_LINK_TIMEOUT when the stream has no space in this time. Nothing is sent then.
  */
 XLinkError_t XLinkWriteDataWithTimeout(streamId_t const streamId, const uint8_t* buffer, int size, unsigned int msTimeout);
 
@@ -412,33 +413,6 @@ void XLinkDeallocateMoveData(void* const data, const uint32_t length);
  * @return Status code of the operation: X_LINK_SUCCESS (0) for success
  */
 XLinkError_t XLinkReleaseData(streamId_t const streamId);
-
-/**
- * @brief Reads data from local stream with timeout in ms. Will only have something if it was written to by the remote.
- * Limitations.
- *      If we reached timeout and the event waiter returned timeout error code
- *      there potentially will be a time frame when XLink still has not marked the read
- *      event as completed with timeout state but the event receiver has just received data
- *      from another end and match that data with the read event. In this case we can lose
- *      data. Should be fixed for the next release.
- * @param[in]   streamId – stream link Id obtained from XLinkOpenStream call
- * @param[out]  packet – structure containing output data buffer and received size
- * @param[in]   timeoutMs – timeout for a read operation in milliseconds
- * @return Status code of the operation: X_LINK_SUCCESS (0) for success
- */
-XLinkError_t XLinkReadDataWithTimeout(streamId_t streamId, streamPacketDesc_t** packet, unsigned int timeoutMs);
-
-/**
- * @brief Sends a package to initiate the writing of data to a remote stream with timeout in ms
- * XLinkWriteDataWithTimeout is not fully supported yet. The XLinkWriteData method is called instead.
- * @warning Actual size of the written data is ALIGN_UP(size, 64)
- * @param[in] streamId – stream link Id obtained from XLinkOpenStream call
- * @param[in] buffer – data buffer to be transmitted
- * @param[in] size – size of the data to be transmitted
- * @param[in] timeoutMs – timeout for a write operation in milliseconds
- * @return Status code of the operation: X_LINK_SUCCESS (0) for success
- */
-XLinkError_t XLinkWriteDataWithTimeout(streamId_t streamId, const uint8_t* buffer, int size, unsigned int timeoutMs);
 
 // ------------------------------------
 // Device streams management. End.

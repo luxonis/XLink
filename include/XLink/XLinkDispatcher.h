@@ -53,8 +53,8 @@ int DispatcherServeEvent(eventId_t id,
 /**
  * @brief Detaches a local event from the waiting caller, when the caller
  *        stops waiting (for example after a timeout).
- *        If the dispatcher did not process the event yet or data for it
- *        came (EVENT_ALLOCATED, EVENT_READY), it waits for the result.
+ *        It removes only an event that waits for data or for space
+ *        (EVENT_BLOCKED). In all other states it waits for the result.
  * @param[in] deviceHandle - device handle of the event
  * @param[in] event - the event given to DispatcherAddEvent()
  * @return 1 if the event was still in the queue. The dispatcher does not
