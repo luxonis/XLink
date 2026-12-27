@@ -90,11 +90,18 @@ int pthread_attr_getinheritsched(pthread_attr_t *attr, int *flag)
 
 
 //Pthread creation
+typedef struct
+{
+    void *(*start_routine)(void *);
+    void *arg;
+} pthread_start_t;
+
 unsigned int __stdcall _pthread_start_routine(void *args)
 {
-    pthread_t *thread = args;
-    thread->tid = GetCurrentThreadId();
-    thread->arg = thread->start_routine(thread->arg);
+    // A copy on the heap: the caller can free or reuse its pthread_t while the thread runs
+    pthread_start_t start = *(pthread_start_t *)args;
+    free(args);
+    start.start_routine(start.arg);
     return 0;
 }
 
@@ -102,6 +109,13 @@ int pthread_create(pthread_t *thread, pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg)
 {
     unsigned stack_size = 0;
+    unsigned tid = 0;
+
+    pthread_start_t *start = malloc(sizeof(*start));
+    if (!start)
+        return 1;
+    start->start_routine = start_routine;
+    start->arg = arg;
 
     /* Save data in pthread_t */
     thread->arg = arg;
@@ -116,11 +130,15 @@ int pthread_create(pthread_t *thread, pthread_attr_t *attr,
         stack_size = (unsigned)attr->stack_size;
     }
 
-    thread->handle = (HANDLE)_beginthreadex((void *)NULL, stack_size, _pthread_start_routine, thread, 0, NULL);
+    thread->handle = (HANDLE)_beginthreadex((void *)NULL, stack_size, _pthread_start_routine, start, 0, &tid);
+    thread->tid = tid;
 
     /* Failed */
     if (!thread->handle)
+    {
+        free(start);
         return 1;
+    }
 
     return 0;
 }
@@ -142,7 +160,7 @@ int _pthread_join(pthread_t *thread, void **res)
     switch (result) {
         case WAIT_OBJECT_0:
             if (res)
-                *res = thread->arg;
+                *res = NULL; // The result of the thread is not kept, nobody needs it
             return 0;
         case WAIT_ABANDONED:
             return EINVAL;

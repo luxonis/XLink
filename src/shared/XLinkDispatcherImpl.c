@@ -809,23 +809,18 @@ void dispatcherCloseLink(void* fd, int fullClose)
         return;
     }
 
-    // TODO investigate race condition that is (probably) later caught
-    // due to changing the global `xLinkDesc_t availableXLinks[MAX_LINKS]`
-    // without any thread protection. The dispatcher thread can be calling this function
-    // while an app thread calls `XLinkReadData()` which calls `getLinkByStreamId()` which calls
-    // both `getLinkById()` and `getXLinkState()`. The latter two read the global `availableXLinks`
-    // and depending on the two threads execution timing could result in the xlink being invalidated
-    // after the app's thread did the "is xlink valid" test. This leads to the app's thread
-    // creating an `xLinkEvent_t` with outdated xlink info. When that event gets to the
-    // event processing loop, the validity of the xlink state will be checked again and be handled
     if (!fullClose) {
         link->peerState = XLINK_DOWN;
         return;
     }
 
-    link->id = INVALID_LINK_ID;
+    if(pthread_mutex_lock(&availableXLinksMutex) != 0) {
+        mvLog(MVLOG_ERROR, "Cannot lock mutex\n");
+        return;
+    }
     link->deviceHandle.xLinkFD = NULL;
     link->peerState = XLINK_NOT_INIT;
+    pthread_mutex_unlock(&availableXLinksMutex);
     link->nextUniqueStreamId = 0;
 
     for (int index = 0; index < XLINK_MAX_STREAMS; index++) {
@@ -843,9 +838,8 @@ void dispatcherCloseLink(void* fd, int fullClose)
         XLinkStreamReset(stream);
     }
 
-    if(XLink_sem_destroy(&link->dispatcherClosedSem)) {
-        mvLog(MVLOG_DEBUG, "Cannot destroy dispatcherClosedSem\n");
-    }
+    // Last step: the next connection can take the link at once
+    freeGivenLink(link);
 }
 
 void dispatcherCloseDeviceFd(xLinkDeviceHandle_t* deviceHandle)

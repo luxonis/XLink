@@ -94,7 +94,6 @@ typedef struct {
     volatile uint32_t resetXLink;
     uint32_t addEventThreads;
     uint32_t semaphores;
-    pthread_t xLinkThreadId;
 
     eventQueueHandler_t lQueue; //local queue
     eventQueueHandler_t rQueue; //remote queue
@@ -118,8 +117,10 @@ typedef struct {
 
 //These will be common for all, Initialized only once
 DispatcherControlFunctions* glControlFunc;
-int numSchedulers;
 xLinkSchedulerState_t schedulerState[MAX_SCHEDULERS];
+// The thread of a scheduler is a user, and each API call is a user while it works with the scheduler. The next link can
+// take a scheduler without users. schedulerId == -1 is not enough for this: the cleanup sets it before its last access.
+static int schedulerUsers[MAX_SCHEDULERS];
 sem_t addSchedulerSem;
 
 static pthread_mutex_t unique_id_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -158,8 +159,13 @@ static void* eventSchedulerRun(void* ctx);
 static int isEventTypeRequest(xLinkEventPriv_t* event);
 static void postAndMarkEventServed(xLinkEventPriv_t *event);
 static int createUniqueID();
-static int findAvailableScheduler();
-static xLinkSchedulerState_t* findCorrespondingScheduler(void* xLinkFD);
+static int takeScheduler();
+static xLinkSchedulerState_t* holdScheduler(void* xLinkFD);
+static void releaseScheduler(xLinkSchedulerState_t* curr);
+static xLinkEvent_t* dispatcherAddEvent(xLinkSchedulerState_t* curr, xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime);
+static int dispatcherWaitEventComplete(xLinkSchedulerState_t* curr, xLinkDeviceHandle_t *deviceHandle, unsigned int timeoutMs);
+static int dispatcherWaitEventCompleteTimeout(xLinkSchedulerState_t* curr, xLinkDeviceHandle_t *deviceHandle, struct timespec abstime);
+static int dispatcherCancelEvent(xLinkSchedulerState_t* curr, xLinkEvent_t *event);
 
 static int dispatcherRequestServe(xLinkEventPriv_t * event, xLinkSchedulerState_t* curr);
 static int dispatcherResponseServe(xLinkEventPriv_t * event, xLinkSchedulerState_t* curr);
@@ -183,6 +189,7 @@ static xLinkEventPriv_t* dispatcherGetNextEvent(xLinkSchedulerState_t* curr);
 
 static int dispatcherClean(xLinkSchedulerState_t* curr);
 static int dispatcherReset(xLinkSchedulerState_t* curr);
+static int dispatcherResetLocked(xLinkSchedulerState_t* curr);
 static int dispatcherDeviceFdDown(xLinkSchedulerState_t* curr);
 
 static void dispatcherFreeEvents(eventQueueHandler_t *queue, xLinkEventState_t state);
@@ -210,7 +217,6 @@ XLinkError_t DispatcherInitialize(DispatcherControlFunctions *controlFunc) {
     }
 
     glControlFunc = controlFunc;
-    numSchedulers = 0;
 
     if (sem_init(&addSchedulerSem, 0, 1)) {
         mvLog(MVLOG_ERROR, "Can't create semaphore\n");
@@ -219,6 +225,7 @@ XLinkError_t DispatcherInitialize(DispatcherControlFunctions *controlFunc) {
 
     for (int i = 0; i < MAX_SCHEDULERS; i++){
         schedulerState[i].schedulerId = -1;
+        schedulerUsers[i] = 0;
     }
 
     return X_LINK_SUCCESS;
@@ -243,12 +250,7 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
 
     pthread_attr_t attr;
     int eventIdx;
-    if (numSchedulers >= MAX_SCHEDULERS)
-    {
-        mvLog(MVLOG_ERROR,"Max number Schedulers reached!\n");
-        return -1;
-    }
-    int idx = findAvailableScheduler();
+    int idx = takeScheduler();
     if (idx == -1) {
         mvLog(MVLOG_ERROR,"Max number Schedulers reached!\n");
         return -1;
@@ -312,7 +314,8 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
     ASSERT_XLINK(ctx);
     ctx->schedulerId = idx;
     ctx->linkId = link->id;
-    int sc = pthread_create(&schedulerState[idx].xLinkThreadId,
+    pthread_t schedulerThread;
+    int sc = pthread_create(&schedulerThread,
                             &attr,
                             eventSchedulerRun,
                             (void*)ctx);
@@ -327,16 +330,15 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
 
 #ifndef __APPLE__
     char schedulerThreadName[MVLOG_MAXIMUM_THREAD_NAME_SIZE];
-    snprintf(schedulerThreadName, sizeof(schedulerThreadName), "Scheduler%.2dThr", schedulerState[idx].schedulerId);
-    sc = pthread_setname_np(schedulerState[idx].xLinkThreadId, schedulerThreadName);
+    snprintf(schedulerThreadName, sizeof(schedulerThreadName), "Scheduler%.2dThr", idx);
+    sc = pthread_setname_np(schedulerThread, schedulerThreadName);
     if (sc != 0) {
         perror("Setting name for indexed scheduler thread failed");
     }
 #endif
 
-    pthread_detach(schedulerState[idx].xLinkThreadId);
+    pthread_detach(schedulerThread);
 
-    numSchedulers++;
     if (pthread_attr_destroy(&attr) != 0) {
         mvLog(MVLOG_ERROR,"pthread_attr_destroy error");
     }
@@ -349,19 +351,23 @@ XLinkError_t DispatcherStartImpl(xLinkDesc_t *link, bool server)
 int DispatcherClean(xLinkDeviceHandle_t *deviceHandle) {
     XLINK_RET_IF(deviceHandle == NULL);
 
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(deviceHandle->xLinkFD);
     XLINK_RET_IF(curr == NULL);
 
-    return dispatcherClean(curr);
+    int rc = dispatcherClean(curr);
+    releaseScheduler(curr);
+    return rc;
 }
 
 int DispatcherDeviceFdDown(xLinkDeviceHandle_t *deviceHandle){
     XLINK_RET_IF(deviceHandle == NULL);
 
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(deviceHandle->xLinkFD);
     XLINK_RET_IF(curr == NULL);
 
-    return dispatcherDeviceFdDown(curr);
+    int rc = dispatcherDeviceFdDown(curr);
+    releaseScheduler(curr);
+    return rc;
 }
 
 int DispatcherWaitResetComplete(void) {
@@ -373,9 +379,16 @@ int DispatcherWaitResetComplete(void) {
 
 xLinkEvent_t* DispatcherAddEvent_(xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime)
 {
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(event->deviceHandle.xLinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(event->deviceHandle.xLinkFD);
     XLINK_RET_ERR_IF(curr == NULL, NULL);
 
+    xLinkEvent_t* ev = dispatcherAddEvent(curr, origin, event, outTime);
+    releaseScheduler(curr);
+    return ev;
+}
+
+static xLinkEvent_t* dispatcherAddEvent(xLinkSchedulerState_t* curr, xLinkEventOrigin_t origin, xLinkEvent_t *event, XLinkTimespec* outTime)
+{
     if (addEventEnter(curr)) {
         return NULL;
     }
@@ -430,9 +443,16 @@ xLinkEvent_t* DispatcherAddEvent(xLinkEventOrigin_t origin, xLinkEvent_t *event)
 
 int DispatcherWaitEventComplete(xLinkDeviceHandle_t *deviceHandle, unsigned int timeoutMs)
 {
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(deviceHandle->xLinkFD);
     ASSERT_XLINK(curr != NULL);
 
+    int rc = dispatcherWaitEventComplete(curr, deviceHandle, timeoutMs);
+    releaseScheduler(curr);
+    return rc;
+}
+
+static int dispatcherWaitEventComplete(xLinkSchedulerState_t* curr, xLinkDeviceHandle_t *deviceHandle, unsigned int timeoutMs)
+{
     XLink_sem_t* id = getSem(pthread_self(), curr);
     if (id == NULL) {
         return -1;
@@ -481,9 +501,16 @@ int DispatcherWaitEventComplete(xLinkDeviceHandle_t *deviceHandle, unsigned int 
 
 int DispatcherWaitEventCompleteTimeout(xLinkDeviceHandle_t *deviceHandle, struct timespec abstime)
 {
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(deviceHandle->xLinkFD);
     ASSERT_XLINK(curr != NULL);
 
+    int rc = dispatcherWaitEventCompleteTimeout(curr, deviceHandle, abstime);
+    releaseScheduler(curr);
+    return rc;
+}
+
+static int dispatcherWaitEventCompleteTimeout(xLinkSchedulerState_t* curr, xLinkDeviceHandle_t *deviceHandle, struct timespec abstime)
+{
     XLink_sem_t* id = getSem(pthread_self(), curr);
     if (id == NULL) {
         return -1;
@@ -549,15 +576,16 @@ char* TypeToStr(int type)
 
 int DispatcherUnblockEvent(eventId_t id, xLinkEventType_t type, streamId_t stream, void *xlinkFD)
 {
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(xlinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(xlinkFD);
     ASSERT_XLINK(curr != NULL);
 
     mvLog(MVLOG_DEBUG,"unblock\n");
     xLinkEventPriv_t* blockedEvent;
+    int found = 0;
 
     XLINK_RET_ERR_IF(pthread_mutex_lock(&(curr->queueMutex)) != 0, 1);
     for (blockedEvent = curr->lQueue.q;
-         blockedEvent < curr->lQueue.q + MAX_EVENTS;
+         blockedEvent < curr->lQueue.q + MAX_EVENTS && !found;
          blockedEvent++)
     {
         if (blockedEvent->isServed == EVENT_BLOCKED &&
@@ -572,8 +600,7 @@ int DispatcherUnblockEvent(eventId_t id, xLinkEventType_t type, streamId_t strea
             if (XLink_sem_post(&curr->notifyDispatcherSem)){
                 mvLog(MVLOG_ERROR, "can't post semaphore\n");
             }
-            XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
-            return 1;
+            found = 1;
         } else {
             mvLog(MVLOG_DEBUG,"%d %s\n",
                   (int)blockedEvent->packet.header.id,
@@ -581,18 +608,20 @@ int DispatcherUnblockEvent(eventId_t id, xLinkEventType_t type, streamId_t strea
         }
     }
     XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
-    return 0;
+    releaseScheduler(curr);
+    return found;
 }
 
 int DispatcherServeEvent(eventId_t id, xLinkEventType_t type, streamId_t stream, void *xlinkFD)
 {
-    xLinkSchedulerState_t* curr = findCorrespondingScheduler(xlinkFD);
+    xLinkSchedulerState_t* curr = holdScheduler(xlinkFD);
     ASSERT_XLINK(curr != NULL);
 
     xLinkEventPriv_t* event;
+    int found = 0;
     XLINK_RET_ERR_IF(pthread_mutex_lock(&(curr->queueMutex)) != 0, 1);
     for (event = curr->lQueue.q;
-         event < curr->lQueue.q + MAX_EVENTS;
+         event < curr->lQueue.q + MAX_EVENTS && !found;
          event++)
     {
         if (((event->packet.header.id == id || id == -1)
@@ -603,12 +632,12 @@ int DispatcherServeEvent(eventId_t id, xLinkEventType_t type, streamId_t stream,
                   (int)event->packet.header.id,
                   TypeToStr((int)event->packet.header.type));
             event->isServed = EVENT_SERVED;
-            XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
-            return 1;
+            found = 1;
         }
     }
     XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
-    return 0;
+    releaseScheduler(curr);
+    return found;
 }
 
 int DispatcherCancelEvent(xLinkDeviceHandle_t *deviceHandle, xLinkEvent_t *event)
@@ -616,9 +645,20 @@ int DispatcherCancelEvent(xLinkDeviceHandle_t *deviceHandle, xLinkEvent_t *event
     XLINK_RET_ERR_IF(deviceHandle == NULL, 1);
     XLINK_RET_ERR_IF(event == NULL, 1);
 
+    xLinkSchedulerState_t* curr = holdScheduler(deviceHandle->xLinkFD);
+    if (curr == NULL) {
+        return 0;
+    }
+
+    int rc = dispatcherCancelEvent(curr, event);
+    releaseScheduler(curr);
+    return rc;
+}
+
+static int dispatcherCancelEvent(xLinkSchedulerState_t* curr, xLinkEvent_t *event)
+{
     while (1) {
-        xLinkSchedulerState_t* curr = findCorrespondingScheduler(deviceHandle->xLinkFD);
-        if (curr == NULL) {
+        if (curr->schedulerId == -1) {
             // Dispatcher is already cleaned, it served all events before
             return 0;
         }
@@ -925,7 +965,8 @@ static void* eventSchedulerRun(void* ctx)
         mvLog(MVLOG_WARN, "Thread attr destroy failed");
     }
 
-    if (dispatcherReset(curr) != 0) {
+    pthread_mutex_lock(&reset_mutex);
+    if (dispatcherResetLocked(curr) != 0) {
         mvLog(MVLOG_WARN, "Failed to reset or was already reset");
     }
 
@@ -935,6 +976,8 @@ static void* eventSchedulerRun(void* ctx)
         mvLog(MVLOG_INFO,"Scheduler thread stopped");
     }
 
+    releaseScheduler(curr); // Before the unlock: the thread that closes the link can open the next one after it
+    pthread_mutex_unlock(&reset_mutex);
     return NULL;
 }
 
@@ -977,37 +1020,51 @@ static int createUniqueID()
     return idCopy;
 }
 
-int findAvailableScheduler()
+static int takeScheduler()
 {
-    int i;
-    for (i = 0; i < MAX_SCHEDULERS; i++)
-        if (schedulerState[i].schedulerId == -1)
-            return i;
-    return -1;
-}
-
-static xLinkSchedulerState_t* findCorrespondingScheduler(void* xLinkFD)
-{
-    int i;
-    XLINK_RET_ERR_IF(pthread_mutex_lock(&num_schedulers_mutex) != 0, NULL);
-    if (xLinkFD == NULL) { //in case of myriad there should be one scheduler
-        if (numSchedulers == 1) {
-            XLINK_RET_ERR_IF(pthread_mutex_unlock(&num_schedulers_mutex) != 0, NULL);
-            return &schedulerState[0];
-        } else {
-            XLINK_RET_ERR_IF(pthread_mutex_unlock(&num_schedulers_mutex) != 0, NULL);
-            return NULL;
+    int idx = -1;
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&num_schedulers_mutex) != 0, -1);
+    for (int i = 0; i < MAX_SCHEDULERS && idx == -1; i++) {
+        if (schedulerUsers[i] == 0) {
+            schedulerUsers[i] = 1;
+            idx = i;
         }
     }
-    for (i=0; i < MAX_SCHEDULERS; i++)
-        if (schedulerState[i].schedulerId != -1 &&
-            schedulerState[i].deviceHandle.xLinkFD == xLinkFD) {
-            XLINK_RET_ERR_IF(pthread_mutex_unlock(&num_schedulers_mutex) != 0, NULL);
-                return &schedulerState[i];
-        }
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&num_schedulers_mutex) != 0, -1);
+    return idx;
+}
 
+static xLinkSchedulerState_t* holdScheduler(void* xLinkFD)
+{
+    if (xLinkFD == NULL) { // The link is closed
+        return NULL;
+    }
+
+    xLinkSchedulerState_t* curr = NULL;
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&num_schedulers_mutex) != 0, NULL);
+    for (int i = 0; i < MAX_SCHEDULERS && curr == NULL; i++) {
+        if (schedulerState[i].schedulerId != -1 && schedulerState[i].deviceHandle.xLinkFD == xLinkFD) {
+            schedulerUsers[i]++;
+            curr = &schedulerState[i];
+        }
+    }
     XLINK_RET_ERR_IF(pthread_mutex_unlock(&num_schedulers_mutex) != 0, NULL);
-    return NULL;
+    return curr;
+}
+
+static void releaseScheduler(xLinkSchedulerState_t* curr)
+{
+    if (pthread_mutex_lock(&num_schedulers_mutex) != 0) {
+        mvLog(MVLOG_ERROR, "Failed to lock num_schedulers_mutex");
+        return;
+    }
+    if (--schedulerUsers[curr - schedulerState] == 0) {
+        curr->deviceHandle.xLinkFD = NULL; // A late call for this link does not find the next one
+        pthread_mutex_destroy(&curr->queueMutex);
+    }
+    if (pthread_mutex_unlock(&num_schedulers_mutex) != 0) {
+        mvLog(MVLOG_ERROR, "Failed to unlock num_schedulers_mutex");
+    }
 }
 
 static int dispatcherRequestServe(xLinkEventPriv_t * event, xLinkSchedulerState_t* curr){
@@ -1243,13 +1300,11 @@ static int dispatcherClean(xLinkSchedulerState_t* curr)
         XLink_sem_destroy(&temp->sem);
         temp++;
     }
-    numSchedulers--;
 
     mvLog(MVLOG_INFO, "Clean Dispatcher Successfully...");
     if(pthread_mutex_unlock(&clean_mutex) != 0) {
         mvLog(MVLOG_ERROR, "Failed to unlock clean_mutex after clearing dispatcher");
     }
-    XLINK_RET_ERR_IF(pthread_mutex_destroy(&(curr->queueMutex)) != 0, 1);
     return 0;
 }
 
@@ -1281,12 +1336,15 @@ static int dispatcherReset(xLinkSchedulerState_t* curr)
     ASSERT_XLINK(curr != NULL);
 
     XLINK_RET_ERR_IF(pthread_mutex_lock(&reset_mutex), 1);
+    int rc = dispatcherResetLocked(curr);
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&reset_mutex), 1);
+    return rc;
+}
+
+static int dispatcherResetLocked(xLinkSchedulerState_t* curr)
+{
     if (curr->dispatcherLinkDown == 1) {
         mvLog(MVLOG_WARN,"Scheduler has already been reset");
-        if(pthread_mutex_unlock(&reset_mutex) != 0) {
-            mvLog(MVLOG_ERROR, "Failed to unlock clean_mutex");
-        }
-
         return 1;
     }
 
@@ -1300,21 +1358,11 @@ static int dispatcherReset(xLinkSchedulerState_t* curr)
         mvLog(MVLOG_INFO, "Failed to clean dispatcher");
     }
 
-    xLinkDesc_t* link = getLink(curr->deviceHandle.xLinkFD);
-    if(link == NULL || XLink_sem_post(&link->dispatcherClosedSem)) {
-        mvLog(MVLOG_DEBUG,"can't post dispatcherClosedSem\n");
-    }
-
     glControlFunc->closeLink(curr->deviceHandle.xLinkFD, 1);
 
     // Set dispatcher link state "down", to disallow resetting again
     curr->dispatcherLinkDown = 1;
     mvLog(MVLOG_DEBUG,"Reset Successfully\n");
-
-    if(pthread_mutex_unlock(&reset_mutex) != 0) {
-        mvLog(MVLOG_ERROR, "Failed to unlock clean_mutex after clearing dispatcher");
-        return 1;
-    }
 
     return 0;
 }
