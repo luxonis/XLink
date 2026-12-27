@@ -16,6 +16,7 @@ int XLink_sem_inc(XLink_sem_t* sem)
     if (sem->refs < 0) {
         // Semaphore has been already destroyed
         XLINK_RET_IF_FAIL(pthread_mutex_unlock(&ref_mutex));
+        errno = EINVAL; // Not an old EINTR: the callers repeat the wait then
         return -1;
     }
 

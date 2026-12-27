@@ -40,6 +40,7 @@ XLinkGlobalHandler_t* glHandler; //TODO need to either protect this with semapho
 
 xLinkDesc_t availableXLinks[MAX_LINKS];
 pthread_mutex_t availableXLinksMutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t linkFreedCond = PTHREAD_COND_INITIALIZER;
 sem_t  pingSem; //to b used by myriad
 DispatcherControlFunctions controlFunctionTbl;
 linkId_t nextUniqueLinkId = 0; //incremental number, doesn't get decremented.
@@ -58,7 +59,6 @@ static uint32_t init_once = 0;
 
 static linkId_t getNextAvailableLinkUniqueId();
 static xLinkDesc_t* getNextAvailableLink();
-static void freeGivenLink(xLinkDesc_t* link);
 static XLinkError_t parsePlatformError(xLinkPlatformErrorCode_t rc);
 
 // ------------------------------------
@@ -203,6 +203,7 @@ XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
         return parsePlatformError(connectStatus);
     }
 
+    const linkId_t id = link->id;
     XLINK_RET_ERR_IF(
         DispatcherStartServer(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
 
@@ -210,9 +211,8 @@ XLinkError_t XLinkServerOnly(XLinkHandler_t* handler)
     while(((sem_wait(&pingSem) == -1) && errno == EINTR))
         continue;
 
-    link->peerState = XLINK_UP;
-    link->hostClosedFD = 0;
-    handler->linkId = link->id;
+    XLINK_RET_ERR_IF(setLinkUp(id), X_LINK_COMMUNICATION_FAIL);
+    handler->linkId = id;
     return X_LINK_SUCCESS;
 }
 
@@ -293,23 +293,29 @@ XLinkError_t XLinkConnect(XLinkHandler_t* handler)
         return parsePlatformError(connectStatus);
     }
     
-    XLINK_RET_ERR_IF(
-        DispatcherStart(link) != X_LINK_SUCCESS, X_LINK_TIMEOUT);
+    // Copies: from the start of the dispatcher, a lost connection frees the link
+    const linkId_t id = link->id;
+    xLinkDeviceHandle_t deviceHandle = link->deviceHandle;
+    if (DispatcherStart(link) != X_LINK_SUCCESS) {
+        XLinkPlatformCloseRemote(&deviceHandle);
+        link->deviceHandle.xLinkFD = NULL;
+        freeGivenLink(link);
+        return X_LINK_TIMEOUT;
+    }
 
     xLinkEvent_t event = {0};
 
     event.header.type = XLINK_PING_REQ;
-    event.deviceHandle = link->deviceHandle;
+    event.deviceHandle = deviceHandle;
     DispatcherAddEvent(EVENT_LOCAL, &event);
 
-    if (DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT)) {
-        DispatcherClean(&link->deviceHandle);
+    if (DispatcherWaitEventComplete(&deviceHandle, XLINK_NO_RW_TIMEOUT)) {
+        DispatcherClean(&deviceHandle);
         return X_LINK_TIMEOUT;
     }
 
-    link->peerState = XLINK_UP;
-    link->hostClosedFD = 0;
-    handler->linkId = link->id;
+    XLINK_RET_ERR_IF(setLinkUp(id), X_LINK_COMMUNICATION_FAIL);
+    handler->linkId = id;
     return X_LINK_SUCCESS;
 }
 
@@ -348,51 +354,47 @@ XLinkError_t XLinkBootFirmware(const deviceDesc_t* deviceDesc, const char* firmw
 
 XLinkError_t XLinkResetRemote(linkId_t id)
 {
-    xLinkDesc_t* link = getLinkById(id);
-    XLINK_RET_IF(link == NULL);
+    xLinkDeviceHandle_t deviceHandle;
+    xLinkState_t state;
+    XLINK_RET_IF(getLinkAndHandle(id, &deviceHandle, &state) == NULL);
 
-    if (getXLinkState(link) != XLINK_UP) {
+    if (state != XLINK_UP) {
         mvLog(MVLOG_WARN, "Link is down, close connection to device without reset");
-        XLinkPlatformCloseRemote(&link->deviceHandle);
+        XLinkPlatformCloseRemote(&deviceHandle);
         return X_LINK_COMMUNICATION_NOT_OPEN;
     }
 
     // Add event to reset device. After sending it, dispatcher will close fd link
     xLinkEvent_t event = {0};
     event.header.type = XLINK_RESET_REQ;
-    event.deviceHandle = link->deviceHandle;
+    event.deviceHandle = deviceHandle;
     mvLog(MVLOG_DEBUG, "sending reset remote event\n");
     DispatcherAddEvent(EVENT_LOCAL, &event);
-    XLINK_RET_ERR_IF(DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT),
+    XLINK_RET_ERR_IF(DispatcherWaitEventComplete(&deviceHandle, XLINK_NO_RW_TIMEOUT),
         X_LINK_TIMEOUT);
 
-    int rc;
-    while(((rc = XLink_sem_wait(&link->dispatcherClosedSem)) == -1) && errno == EINTR)
-        continue;
+    XLINK_RET_ERR_IF(waitLinkFreed(id), X_LINK_ERROR);
     XLINK_RET_ERR_IF(DispatcherWaitResetComplete(), X_LINK_ERROR);
-    if(rc) {
-        mvLog(MVLOG_ERROR,"can't wait dispatcherClosedSem\n");
-        return X_LINK_ERROR;
-    }
 
     return X_LINK_SUCCESS;
 }
 
 XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
 {
-    xLinkDesc_t* link = getLinkById(id);
-    XLINK_RET_IF(link == NULL);
+    xLinkDeviceHandle_t deviceHandle;
+    xLinkState_t state;
+    XLINK_RET_IF(getLinkAndHandle(id, &deviceHandle, &state) == NULL);
 
-    if (getXLinkState(link) != XLINK_UP) {
+    if (state != XLINK_UP) {
         mvLog(MVLOG_WARN, "Link is down, close connection to device without reset");
-        XLinkPlatformCloseRemote(&link->deviceHandle);
+        XLinkPlatformCloseRemote(&deviceHandle);
         return X_LINK_COMMUNICATION_NOT_OPEN;
     }
 
     // Add event to reset device. After sending it, dispatcher will close fd link
     xLinkEvent_t event = {0};
     event.header.type = XLINK_RESET_REQ;
-    event.deviceHandle = link->deviceHandle;
+    event.deviceHandle = deviceHandle;
     mvLog(MVLOG_DEBUG, "sending reset remote event\n");
 
     struct timespec start;
@@ -413,21 +415,17 @@ XLinkError_t XLinkResetRemoteTimeout(linkId_t id, int timeoutMs)
         return X_LINK_ERROR;
     }
 
-    XLinkError_t ret = DispatcherWaitEventCompleteTimeout(&link->deviceHandle, absTimeout);
+    XLinkError_t ret = DispatcherWaitEventCompleteTimeout(&deviceHandle, absTimeout);
 
     if(ret != X_LINK_SUCCESS){
         // Closing device link unblocks any blocked events
         // Afterwards the dispatcher can properly cleanup in its own thread
-        DispatcherDeviceFdDown(&link->deviceHandle);
+        DispatcherDeviceFdDown(&deviceHandle);
     }
 
     // Wait for dispatcher to be closed
-    int rc = XLink_sem_wait(&link->dispatcherClosedSem);
+    XLINK_RET_ERR_IF(waitLinkFreed(id), X_LINK_ERROR);
     XLINK_RET_ERR_IF(DispatcherWaitResetComplete(), X_LINK_ERROR);
-    if(rc) {
-        mvLog(MVLOG_ERROR,"can't wait dispatcherClosedSem\n");
-        return X_LINK_ERROR;
-    }
 
     return ret;
 
@@ -606,32 +604,10 @@ xLinkDesc_t* getNextAvailableLink() {
 
     xLinkDesc_t* link = &availableXLinks[i];
 
-    if (XLink_sem_init(&link->dispatcherClosedSem, 0 ,0)) {
-        mvLog(MVLOG_ERROR, "Cannot initialize semaphore\n");
-        XLINK_RET_ERR_IF(pthread_mutex_unlock(&availableXLinksMutex) != 0, NULL);
-        return NULL;
-    }
-
     link->id = id;
     XLINK_RET_ERR_IF(pthread_mutex_unlock(&availableXLinksMutex) != 0, NULL);
 
     return link;
-}
-
-void freeGivenLink(xLinkDesc_t* link) {
-
-    if(pthread_mutex_lock(&availableXLinksMutex) != 0){
-        mvLog(MVLOG_ERROR, "Cannot lock mutex\n");
-        return;
-    }
-
-    link->id = INVALID_LINK_ID;
-    if (XLink_sem_destroy(&link->dispatcherClosedSem)) {
-        mvLog(MVLOG_ERROR, "Cannot destroy semaphore\n");
-    }
-
-    pthread_mutex_unlock(&availableXLinksMutex);
-
 }
 
 XLinkError_t parsePlatformError(xLinkPlatformErrorCode_t rc) {

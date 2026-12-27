@@ -40,7 +40,7 @@ static XLinkError_t addEvent_(xLinkEvent_t *event, unsigned int timeoutMs, XLink
 static XLinkError_t addEventWithPerf(xLinkEvent_t *event, float* opTime, unsigned int timeoutMs);
 static XLinkError_t addEventWithPerf_(xLinkEvent_t *event, float* opTime, unsigned int timeoutMs, XLinkTimespec* outTime);
 static XLinkError_t addEventWithPerfTimeout(xLinkEvent_t *event, float* opTime, unsigned int msTimeout);
-static XLinkError_t getLinkByStreamId(streamId_t streamId, xLinkDesc_t** out_link);
+static XLinkError_t getLinkByStreamId(streamId_t streamId, xLinkDesc_t** out_link, xLinkDeviceHandle_t* out_deviceHandle);
 
 // ------------------------------------
 // Helpers declaration. End.
@@ -51,10 +51,12 @@ streamId_t XLinkOpenStream(linkId_t id, const char* name, int stream_write_size)
     XLINK_RET_ERR_IF(name == NULL, INVALID_STREAM_ID);
     XLINK_RET_ERR_IF(stream_write_size < 0, INVALID_STREAM_ID);
 
-    xLinkDesc_t* link = getLinkById(id);
+    xLinkDeviceHandle_t deviceHandle;
+    xLinkState_t state;
+    xLinkDesc_t* link = getLinkAndHandle(id, &deviceHandle, &state);
     mvLog(MVLOG_DEBUG,"%s() id %d link %p\n", __func__, id, link);
     XLINK_RET_ERR_IF(link == NULL, INVALID_STREAM_ID);
-    XLINK_RET_ERR_IF(getXLinkState(link) != XLINK_UP, INVALID_STREAM_ID);
+    XLINK_RET_ERR_IF(state != XLINK_UP, INVALID_STREAM_ID);
     XLINK_RET_ERR_IF(strlen(name) >= MAX_STREAM_NAME_LENGTH, INVALID_STREAM_ID);
 
     if(stream_write_size > 0)
@@ -63,13 +65,13 @@ streamId_t XLinkOpenStream(linkId_t id, const char* name, int stream_write_size)
 
         xLinkEvent_t event = {0};
         XLINK_INIT_EVENT(event, INVALID_STREAM_ID, XLINK_CREATE_STREAM_REQ,
-                         stream_write_size, NULL, link->deviceHandle);
+                         stream_write_size, NULL, deviceHandle);
         mv_strncpy(event.header.streamName, MAX_STREAM_NAME_LENGTH,
                    name, MAX_STREAM_NAME_LENGTH - 1);
 
         XLINK_RET_ERR_IF(DispatcherAddEvent(EVENT_LOCAL, &event) == NULL, INVALID_STREAM_ID);
         XLINK_RET_ERR_IF(
-            DispatcherWaitEventComplete(&link->deviceHandle, XLINK_NO_RW_TIMEOUT),
+            DispatcherWaitEventComplete(&deviceHandle, XLINK_NO_RW_TIMEOUT),
             INVALID_STREAM_ID);
 
         XLinkError_t eventStatus = checkEventHeader(event.header);
@@ -106,12 +108,13 @@ streamId_t XLinkOpenStream(linkId_t id, const char* name, int stream_write_size)
 XLinkError_t XLinkCloseStream(streamId_t const streamId)
 {
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_CLOSE_STREAM_REQ,
-        0, NULL, link->deviceHandle);
+        0, NULL, deviceHandle);
 
     XLINK_RET_IF(addEvent(&event, XLINK_NO_RW_TIMEOUT));
     return X_LINK_SUCCESS;
@@ -155,12 +158,13 @@ XLinkError_t XLinkWriteData_(streamId_t streamId, const uint8_t* buffer,
 
     float opTime = 0.0f;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_WRITE_REQ,
-        size,(void*)buffer, link->deviceHandle);
+        size,(void*)buffer, deviceHandle);
 
     XLINK_RET_IF(addEventWithPerf_(&event, &opTime, XLINK_NO_RW_TIMEOUT, outTSend));
 
@@ -183,12 +187,13 @@ XLinkError_t XLinkWriteFd_(streamId_t streamId, const long fd, XLinkTimespec* ou
 {
     float opTime = 0.0f;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_WRITE_FD_REQ,
-        sizeof(long),(void*)fd, link->deviceHandle);
+        sizeof(long),(void*)fd, deviceHandle);
 
     event.data2 = (void*)NULL;
     event.data2Size = -1;
@@ -229,12 +234,13 @@ XLinkError_t XLinkWriteFdData(streamId_t streamId, const long fd, const uint8_t*
 
     float opTime = 0;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId = EXTRACT_STREAM_ID(streamId);
 
     int totalSize = dataSize;
     xLinkEvent_t event = {0};
-    XLINK_INIT_EVENT(event, streamId, XLINK_WRITE_FD_REQ, totalSize, (void*)fd, link->deviceHandle);
+    XLINK_INIT_EVENT(event, streamId, XLINK_WRITE_FD_REQ, totalSize, (void*)fd, deviceHandle);
 
     event.data2 = (void*)dataBuffer;
     event.data2Size = dataSize;
@@ -280,12 +286,13 @@ XLinkError_t XLinkWriteData2(streamId_t streamId, const uint8_t* buffer1, int bu
 
     float opTime = 0;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId = EXTRACT_STREAM_ID(streamId);
 
     int totalSize = buffer1Size + buffer2Size;
     xLinkEvent_t event = {0};
-    XLINK_INIT_EVENT(event, streamId, XLINK_WRITE_REQ, totalSize,(void*)buffer1, link->deviceHandle);
+    XLINK_INIT_EVENT(event, streamId, XLINK_WRITE_REQ, totalSize,(void*)buffer1, deviceHandle);
     event.data2 = (void*)buffer2;
     event.data2Size = buffer2Size;
 
@@ -305,12 +312,13 @@ XLinkError_t XLinkReadData(streamId_t const streamId, streamPacketDesc_t** packe
 
     float opTime = 0.0f;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_READ_REQ,
-        0, NULL, link->deviceHandle);
+        0, NULL, deviceHandle);
 
     XLINK_RET_IF(addEventWithPerf(&event, &opTime, XLINK_NO_RW_TIMEOUT));
 
@@ -337,12 +345,13 @@ XLinkError_t XLinkWriteDataWithTimeout(streamId_t const streamId, const uint8_t*
 
     float opTime = 0.0f;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_WRITE_REQ,
-        size,(void*)buffer, link->deviceHandle);
+        size,(void*)buffer, deviceHandle);
 
     mvLog(MVLOG_WARN,"XLinkWriteDataWithTimeout is not fully supported yet. The XLinkWriteData method is called instead. Desired timeout = %d\n", timeoutMs);
     XLINK_RET_IF_FAIL(addEventWithPerf(&event, &opTime, timeoutMs));
@@ -363,12 +372,13 @@ XLinkError_t XLinkReadDataWithTimeout(streamId_t streamId, streamPacketDesc_t** 
 
     float opTime = 0.0f;
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamId, XLINK_READ_REQ,
-        0, NULL, link->deviceHandle);
+        0, NULL, deviceHandle);
 
     XLINK_RET_IF_FAIL(addEventWithPerf(&event, &opTime, timeoutMs));
 
@@ -393,12 +403,13 @@ XLinkError_t XLinkReadMoveData(streamId_t const streamId, streamPacketDesc_t* co
 
     float opTime = 0;
     xLinkDesc_t *link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_READ_REQ,
-                     0, NULL, link->deviceHandle);
+                     0, NULL, deviceHandle);
     event.header.flags.bitField.moveSemantic = 1;
     XLINK_RET_IF(addEventWithPerf(&event, &opTime, XLINK_NO_RW_TIMEOUT));
 
@@ -437,12 +448,13 @@ XLinkError_t XLinkReadMoveDataWithTimeout(streamId_t const streamId, streamPacke
 
     float opTime = 0;
     xLinkDesc_t *link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_READ_REQ,
-                     0, NULL, link->deviceHandle);
+                     0, NULL, deviceHandle);
     event.header.flags.bitField.moveSemantic = 1;
 
     const XLinkError_t rc = addEventWithPerfTimeout(&event, &opTime, msTimeout);
@@ -484,12 +496,13 @@ void XLinkDeallocateMoveData(void* const data, const uint32_t length) {
 XLinkError_t XLinkReleaseData(streamId_t const streamId)
 {
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_READ_REL_REQ,
-        0, NULL, link->deviceHandle);
+        0, NULL, deviceHandle);
 
     XLINK_RET_IF(addEvent(&event, XLINK_NO_RW_TIMEOUT));
 
@@ -499,12 +512,13 @@ XLinkError_t XLinkReleaseData(streamId_t const streamId)
 XLinkError_t XLinkReleaseSpecificData(streamId_t streamId, streamPacketDesc_t* packetDesc)
 {
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
     XLINK_INIT_EVENT(event, streamId, XLINK_READ_REL_SPEC_REQ,
-        0, (void*)packetDesc->data, link->deviceHandle);
+        0, (void*)packetDesc->data, deviceHandle);
 
     XLINK_RET_IF(addEvent(&event, XLINK_NO_RW_TIMEOUT));
 
@@ -514,11 +528,12 @@ XLinkError_t XLinkReleaseSpecificData(streamId_t streamId, streamPacketDesc_t* p
 XLinkError_t XLinkGetFillLevel(streamId_t const streamId, int isRemote, int* fillLevel)
 {
     xLinkDesc_t* link = NULL;
-    XLINK_RET_IF(getLinkByStreamId(streamId, &link));
+    xLinkDeviceHandle_t deviceHandle;
+    XLINK_RET_IF(getLinkByStreamId(streamId, &link, &deviceHandle));
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     streamDesc_t* stream =
-        getStreamById(link->deviceHandle.xLinkFD, streamIdOnly);
+        getStreamById(deviceHandle.xLinkFD, streamIdOnly);
     ASSERT_XLINK(stream);
 
     if (isRemote) {
@@ -585,9 +600,6 @@ XLinkError_t addEvent_(xLinkEvent_t *event, unsigned int timeoutMs, XLinkTimespe
 
     if (timeoutMs != XLINK_NO_RW_TIMEOUT) {
         ASSERT_XLINK(event->header.type == XLINK_READ_REQ);
-        xLinkDesc_t* link;
-        getLinkByStreamId(event->header.streamId, &link);
-
         if (DispatcherWaitEventComplete(&event->deviceHandle, timeoutMs))  // timeout reached
         {
             streamDesc_t* stream = getStreamById(event->deviceHandle.xLinkFD,
@@ -697,14 +709,15 @@ XLinkError_t addEventWithPerfTimeout(xLinkEvent_t *event, float* opTime, unsigne
     return X_LINK_SUCCESS;
 }
 
-static XLinkError_t getLinkByStreamId(streamId_t streamId, xLinkDesc_t** out_link) {
+static XLinkError_t getLinkByStreamId(streamId_t streamId, xLinkDesc_t** out_link, xLinkDeviceHandle_t* out_deviceHandle) {
     ASSERT_XLINK(out_link != NULL);
 
     linkId_t id = EXTRACT_LINK_ID(streamId);
-    *out_link = getLinkById(id);
+    xLinkState_t state;
+    *out_link = getLinkAndHandle(id, out_deviceHandle, &state);
 
     XLINK_RET_ERR_IF(*out_link == NULL, X_LINK_ERROR);
-    XLINK_RET_ERR_IF(getXLinkState(*out_link) != XLINK_UP,
+    XLINK_RET_ERR_IF(state != XLINK_UP,
                     X_LINK_COMMUNICATION_NOT_OPEN);
 
     return X_LINK_SUCCESS;
