@@ -353,8 +353,9 @@ XLinkError_t XLinkWriteDataWithTimeout(streamId_t const streamId, const uint8_t*
     XLINK_INIT_EVENT(event, streamIdOnly, XLINK_WRITE_REQ,
         size,(void*)buffer, deviceHandle);
 
-    mvLog(MVLOG_WARN,"XLinkWriteDataWithTimeout is not fully supported yet. The XLinkWriteData method is called instead. Desired timeout = %d\n", timeoutMs);
-    XLINK_RET_IF_FAIL(addEventWithPerf(&event, &opTime, timeoutMs));
+    const XLinkError_t rc = addEventWithPerfTimeout(&event, &opTime, timeoutMs);
+    if(rc == X_LINK_TIMEOUT) return rc;
+    else XLINK_RET_IF(rc);
 
     if( glHandler->profEnable) {
         glHandler->profilingData.totalWriteBytes += size;
@@ -377,10 +378,12 @@ XLinkError_t XLinkReadDataWithTimeout(streamId_t streamId, streamPacketDesc_t** 
     streamId_t streamIdOnly = EXTRACT_STREAM_ID(streamId);
 
     xLinkEvent_t event = {0};
-    XLINK_INIT_EVENT(event, streamId, XLINK_READ_REQ,
+    XLINK_INIT_EVENT(event, streamIdOnly, XLINK_READ_REQ,
         0, NULL, deviceHandle);
 
-    XLINK_RET_IF_FAIL(addEventWithPerf(&event, &opTime, timeoutMs));
+    const XLinkError_t rc = addEventWithPerfTimeout(&event, &opTime, timeoutMs);
+    if(rc == X_LINK_TIMEOUT) return rc;
+    else XLINK_RET_IF(rc);
 
     *packet = (streamPacketDesc_t *)event.data;
     if(*packet == NULL) {

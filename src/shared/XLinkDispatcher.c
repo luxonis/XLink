@@ -675,11 +675,11 @@ static int dispatcherCancelEvent(xLinkSchedulerState_t* curr, xLinkEvent_t *even
                 continue;
             }
             found = 1;
-            if (queuedEvent->isServed == EVENT_ALLOCATED ||
-                queuedEvent->isServed == EVENT_READY) {
+            if (queuedEvent->isServed != EVENT_BLOCKED) {
                 // The dispatcher did not process this event yet, processes it
-                // now or data for it came. It does not wait for the remote to
-                // do this. Wait for the result, else data can be lost.
+                // now or data for it came, or it sent the data of a write (from
+                // the memory of the caller) and waits for the remote to confirm.
+                // Wait for the result, else data can be lost.
                 inProgress = 1;
                 continue;
             }
@@ -687,15 +687,8 @@ static int dispatcherCancelEvent(xLinkSchedulerState_t* curr, xLinkEvent_t *even
                   (int)queuedEvent->packet.header.id,
                   TypeToStr((int)queuedEvent->packet.header.type),
                   queuedEvent->isServed);
-            // The caller does not wait any more and its event (on the caller
-            // stack) becomes invalid. Do not copy the result to it and do not
-            // post the semaphore of the caller thread.
-            queuedEvent->retEv = NULL;
-            queuedEvent->sem = NULL;
-            if (queuedEvent->isServed == EVENT_BLOCKED) {
-                // Event is not in progress, remove it from the queue
-                queuedEvent->isServed = EVENT_SERVED;
-            }
+            // Event is not in progress, remove it from the queue
+            queuedEvent->isServed = EVENT_SERVED;
         }
         XLINK_RET_ERR_IF(pthread_mutex_unlock(&(curr->queueMutex)) != 0, 1);
 

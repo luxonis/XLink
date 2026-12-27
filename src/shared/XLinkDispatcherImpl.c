@@ -408,6 +408,7 @@ int dispatcherLocalEventGetResponse(xLinkEvent_t* event, xLinkEvent_t* response,
 
             if(!isStreamSpaceEnoughFor(stream, event->header.size)){
                 mvLog(MVLOG_DEBUG,"local NACK RTS. stream '%s' is full (event %d)\n", stream->name, event->header.id);
+                event->header.flags.bitField.ack = 0; // If the link closes before the stream has space, the write failed
                 event->header.flags.bitField.block = 1;
                 event->header.flags.bitField.localServe = 1;
                 // TODO: easy to implement non-blocking read here, just return nack
