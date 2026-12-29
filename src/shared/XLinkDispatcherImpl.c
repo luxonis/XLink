@@ -315,6 +315,22 @@ int dispatcherEventSend(xLinkEvent_t *event, XLinkTimespec* sendTime)
     event->header.tsecLsb = (uint32_t)stime.tv_sec;
     event->header.tsecMsb = (uint32_t)(stime.tv_sec >> 32);
     event->header.tnsec = (uint32_t)stime.tv_nsec;
+
+    if (event->deviceHandle.protocol == X_LINK_TCP_IP && event->header.type == XLINK_WRITE_REQ) {
+        int size = (int)event->header.size;
+        int size2 = (event->data2 != NULL && event->data2Size > 0) ? event->data2Size : 0;
+        if (size2 == 0 || (event->data != NULL && size > size2)) {
+            void* parts[] = {&event->header, event->data, event->data2};
+            int sizes[] = {(int)sizeof(event->header), size - size2, size2};
+            int rc = XLinkPlatformWriteParts(&event->deviceHandle, parts, sizes, 3);
+            if(rc < 0) {
+                mvLog(MVLOG_ERROR,"Write failed %d | event %s\n", rc, TypeToStr(event->header.type));
+                return rc;
+            }
+            return 0;
+        }
+    }
+
     int rc = XLinkPlatformWrite(&event->deviceHandle,
         &event->header, sizeof(event->header));
 

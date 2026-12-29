@@ -110,6 +110,18 @@ int XLinkPlatformWrite(xLinkDeviceHandle_t *deviceHandle, void *data, int size)
     }
 }
 
+int XLinkPlatformWriteParts(xLinkDeviceHandle_t *deviceHandle, void* const* data, const int* size, int count)
+{
+    if(!XLinkIsProtocolInitialized(deviceHandle->protocol)) {
+        return X_LINK_PLATFORM_DRIVER_NOT_LOADED+deviceHandle->protocol;
+    }
+
+    if(deviceHandle->protocol == X_LINK_TCP_IP) {
+        return tcpipPlatformWriteParts(deviceHandle->xLinkFD, data, size, count);
+    }
+    return X_LINK_PLATFORM_INVALID_PARAMETERS;
+}
+
 int XLinkPlatformWriteFd(xLinkDeviceHandle_t *deviceHandle, const long fd, void *data2, int size2)
 {
     if(!XLinkIsProtocolInitialized(deviceHandle->protocol)) {
