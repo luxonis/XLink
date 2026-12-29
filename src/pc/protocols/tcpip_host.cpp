@@ -42,6 +42,7 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <net/if.h>
@@ -945,8 +946,14 @@ int tcpipPlatformRead(void *fdKey, void *data, int size)
 
 int tcpipPlatformWrite(void *fdKey, void *data, int size)
 {
-    int byteCount = 0;
+    return tcpipPlatformWriteParts(fdKey, &data, &size, 1);
+}
 
+int tcpipPlatformWriteParts(void *fdKey, void* const* data, const int* size, int count)
+{
+    if(count > 3) {
+        return -1;
+    }
     void* tmpsockfd = NULL;
     if(getPlatformDeviceFdFromKey(fdKey, &tmpsockfd)){
         mvLog(MVLOG_FATAL, "Cannot find file descriptor by key: %" PRIxPTR, (uintptr_t) fdKey);
@@ -954,25 +961,60 @@ int tcpipPlatformWrite(void *fdKey, void *data, int size)
     }
     TCPIP_SOCKET sock = (TCPIP_SOCKET) (uintptr_t) tmpsockfd;
 
-    while(byteCount < size)
-    {
-        // Use send instead of write and ignore SIGPIPE
-        //rc = write((intptr_t)fd, &((char*)data)[byteCount], size - byteCount);
+    char* base[3];
+    size_t len[3];
+    int n = 0;
+    for(int i = 0; i < count; i++) {
+        if(size[i] > 0) {
+            base[n] = (char*)data[i];
+            len[n] = (size_t)size[i];
+            n++;
+        }
+    }
 
+    int first = 0;
+    while(first < n)
+    {
+        size_t sent = 0;
+#if (defined(_WIN32) || defined(_WIN64))
+        WSABUF buf[3];
+        for(int i = first; i < n; i++) {
+            buf[i - first].buf = base[i];
+            buf[i - first].len = (ULONG)len[i];
+        }
+        DWORD rc = 0;
+        if(WSASend(sock, buf, n - first, &rc, 0, NULL, NULL) != 0 || rc == 0)
+        {
+            return -1;
+        }
+        sent = rc;
+#else
+        struct iovec iov[3];
+        for(int i = first; i < n; i++) {
+            iov[i - first].iov_base = base[i];
+            iov[i - first].iov_len = len[i];
+        }
+        struct msghdr msg = {};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = n - first;
         int flags = 0;
         #if defined(MSG_NOSIGNAL)
-            // Use flag NOSIGNAL on send call
             flags = MSG_NOSIGNAL;
         #endif
-
-        int rc = send(sock, &((char*)data)[byteCount], size - byteCount, flags);
+        ssize_t rc = sendmsg(sock, &msg, flags);
         if(rc <= 0)
         {
             return -1;
         }
-        else
-        {
-            byteCount += rc;
+        sent = (size_t)rc;
+#endif
+        while(first < n && sent >= len[first]) {
+            sent -= len[first];
+            first++;
+        }
+        if(first < n) {
+            base[first] += sent;
+            len[first] -= sent;
         }
     }
 

@@ -89,6 +89,7 @@ xLinkPlatformErrorCode_t XLinkPlatformCloseRemote(xLinkDeviceHandle_t* deviceHan
 // ------------------------------------
 
 int XLinkPlatformWrite(xLinkDeviceHandle_t *deviceHandle, void *data, int size);
+int XLinkPlatformWriteParts(xLinkDeviceHandle_t *deviceHandle, void* const* data, const int* size, int count);
 int XLinkPlatformWriteFd(xLinkDeviceHandle_t *deviceHandle, const long fd, void *data2, int size2);
 int XLinkPlatformRead(xLinkDeviceHandle_t *deviceHandle, void *data, int size, long *fd);
 int XLinkPlatformGateWrite(const char *name, void *data, int size, int timeout);
