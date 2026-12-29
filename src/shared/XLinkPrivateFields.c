@@ -51,6 +51,70 @@ xLinkDesc_t* getLink(void* fd)
     return NULL;
 }
 
+xLinkDesc_t* getLinkAndHandle(linkId_t id, xLinkDeviceHandle_t* deviceHandle, xLinkState_t* state)
+{
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&availableXLinksMutex) != 0, NULL);
+
+    xLinkDesc_t* link = NULL;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        if (availableXLinks[i].id == id && availableXLinks[i].deviceHandle.xLinkFD != NULL) {
+            link = &availableXLinks[i];
+            *deviceHandle = link->deviceHandle;
+            *state = link->peerState;
+            break;
+        }
+    }
+
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&availableXLinksMutex) != 0, NULL);
+    return link;
+}
+
+int setLinkUp(linkId_t id)
+{
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&availableXLinksMutex) != 0, -1);
+
+    int rc = -1;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        if (availableXLinks[i].id == id && availableXLinks[i].deviceHandle.xLinkFD != NULL) {
+            availableXLinks[i].peerState = XLINK_UP;
+            availableXLinks[i].hostClosedFD = 0;
+            rc = 0;
+            break;
+        }
+    }
+
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&availableXLinksMutex) != 0, -1);
+    return rc;
+}
+
+void freeGivenLink(xLinkDesc_t* link)
+{
+    if (pthread_mutex_lock(&availableXLinksMutex) != 0) {
+        mvLog(MVLOG_ERROR, "Cannot lock mutex\n");
+        return;
+    }
+
+    link->id = INVALID_LINK_ID;
+    pthread_cond_broadcast(&linkFreedCond);
+
+    pthread_mutex_unlock(&availableXLinksMutex);
+}
+
+int waitLinkFreed(linkId_t id)
+{
+    XLINK_RET_ERR_IF(pthread_mutex_lock(&availableXLinksMutex) != 0, -1);
+
+    int rc = 0;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        while (availableXLinks[i].id == id && rc == 0) {
+            rc = pthread_cond_wait(&linkFreedCond, &availableXLinksMutex);
+        }
+    }
+
+    XLINK_RET_ERR_IF(pthread_mutex_unlock(&availableXLinksMutex) != 0, -1);
+    return rc;
+}
+
 streamId_t getStreamIdByName(xLinkDesc_t* link, const char* name)
 {
     streamDesc_t* stream = getStreamByName(link, name);
@@ -113,11 +177,4 @@ void releaseStream(streamDesc_t* stream)
     else {
         mvLog(MVLOG_DEBUG,"trying to release a semaphore for a released stream\n");
     }
-}
-
-xLinkState_t getXLinkState(xLinkDesc_t* link)
-{
-    XLINK_RET_ERR_IF(link == NULL, XLINK_NOT_INIT);
-    mvLog(MVLOG_DEBUG,"%s() link %p link->peerState %d\n", __func__,link, link->peerState);
-    return link->peerState;
 }

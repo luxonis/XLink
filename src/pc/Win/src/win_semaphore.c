@@ -77,11 +77,15 @@ int sem_timedwait(sem_t *sem, const struct timespec *ts) {
         return ls_set_errno(EINVAL);
     }
 
-    unsigned long long t = (ts->tv_sec - cts.tv_sec) * 1000;
+    long long t = (long long)(ts->tv_sec - cts.tv_sec) * 1000;
     t += (ts->tv_nsec - cts.tv_nsec) / 1000000;
+    if (t < 0) {
+        t = 0;
+    }
 
-    if (WaitForSingleObject(s->handle, (DWORD)t) != WAIT_OBJECT_0) {
-        return ls_set_errno(EINVAL);
+    const DWORD rc = WaitForSingleObject(s->handle, (DWORD)t);
+    if (rc != WAIT_OBJECT_0) {
+        return ls_set_errno(rc == WAIT_TIMEOUT ? ETIMEDOUT : EINVAL);
     }
 
     return 0;

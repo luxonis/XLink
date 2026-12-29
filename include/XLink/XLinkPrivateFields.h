@@ -15,7 +15,7 @@
 #define EXTRACT_STREAM_ID(streamId) ((streamId) & STREAM_ID_MASK)
 
 #define COMBINE_IDS(streamId, linkid) \
-    streamId = streamId | ((linkid & LINK_ID_MASK) << LINK_ID_SHIFT);
+    streamId = streamId | (((uint32_t)linkid & LINK_ID_MASK) << LINK_ID_SHIFT);
 
 // ------------------------------------
 // Global fields declaration. Begin.
@@ -26,6 +26,7 @@ extern XLinkGlobalHandler_t* glHandler; //TODO need to either protect this with 
 
 extern xLinkDesc_t availableXLinks[MAX_LINKS];
 extern pthread_mutex_t availableXLinksMutex;
+extern pthread_cond_t linkFreedCond;
 extern DispatcherControlFunctions controlFunctionTbl;
 extern sem_t  pingSem; //to b used by myriad
 
@@ -40,8 +41,13 @@ extern sem_t  pingSem; //to b used by myriad
 
 xLinkDesc_t* getLinkById(linkId_t id);
 xLinkDesc_t* getLink(void* fd);
-xLinkState_t getXLinkState(xLinkDesc_t* link);
 
+// The dispatcher thread clears and frees a link when it closes, and then the next connection can take its entry. So the
+// calls of the API use a copy of the device handle, and the threads that open and close a link use its id.
+xLinkDesc_t* getLinkAndHandle(linkId_t id, xLinkDeviceHandle_t* deviceHandle, xLinkState_t* state);
+int setLinkUp(linkId_t id);
+void freeGivenLink(xLinkDesc_t* link);
+int waitLinkFreed(linkId_t id);
 
 streamId_t getStreamIdByName(xLinkDesc_t* link, const char* name);
 

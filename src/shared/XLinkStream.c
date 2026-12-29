@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <stddef.h>
 #include <string.h>
 
 #include "XLinkStream.h"
@@ -45,6 +46,7 @@ void XLinkStreamReset(streamDesc_t* stream) {
 
     // sets all stream fields, including the packets circular buffer to NULL
     // with no check to see if something is open, packet is "blocked", etc.
-    memset(stream, 0, sizeof(*stream));
+    // The semaphore stays destroyed: a thread that found the stream before the reset must not wait for it
+    memset(stream, 0, offsetof(streamDesc_t, sem));
     stream->id = INVALID_STREAM_ID;
 }
